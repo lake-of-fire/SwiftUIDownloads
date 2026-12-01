@@ -79,7 +79,8 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
                 deleteAfterImport: deleteAfterImport,
                 glossaryFTSEnabled: glossaryFTSEnabled,
                 importOperationIdentifier: importOperationIdentifier
-            )
+            ),
+            decompressesBrotli: decompressesBrotli
         )
     }
 }

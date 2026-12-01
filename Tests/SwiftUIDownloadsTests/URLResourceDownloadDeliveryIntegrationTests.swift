@@ -4,6 +4,9 @@ import XCTest
 @testable import SwiftUIDownloads
 
 private final class DeliveryScenarioURLProtocol: URLProtocol {
+    static let signedEPUBURL = URL(string: "https://delivery.test/opaque.br?sig=a%2Fb+%2523")!
+    static let epubBytes = Data("PK\u{03}\u{04}epub-payload".utf8)
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -11,6 +14,7 @@ private final class DeliveryScenarioURLProtocol: URLProtocol {
         guard let url = request.url else { return }
         var headers = ["ETag": "delivery-v1", "Last-Modified": "Sun, 06 Nov 1994 08:49:37 GMT"]
         var status = 200
+        var payload = Data("payload".utf8)
         switch url.lastPathComponent {
         case "partial":
             status = 206
@@ -20,11 +24,18 @@ private final class DeliveryScenarioURLProtocol: URLProtocol {
         case "retry":
             status = 503
             headers["Retry-After"] = "7"
+        case "opaque.br":
+            guard url.absoluteString == Self.signedEPUBURL.absoluteString else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            headers["Content-Type"] = "application/epub+zip"
+            payload = Self.epubBytes
         default: break
         }
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("payload".utf8))
+        client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -73,6 +84,52 @@ final class URLResourceDownloadDeliveryIntegrationTests: XCTestCase {
         })
     }
 
+    @MainActor
+    func testVerbatimTransferInstallsSignedBrotliSuffixAndRejectsConflictingReplay() async throws {
+        let id = UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let namespace = "DownloadTransferPolicyTests.\(id)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: namespace))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults, metadataCacheNamespace: namespace
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DeliveryScenarioURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            session.invalidateAndCancel()
+            defaults.removePersistentDomain(forName: namespace)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let url = DeliveryScenarioURLProtocol.signedEPUBURL
+        let destination = directory.appendingPathComponent("opaque.br.epub")
+        let download = Downloadable(
+            url: url, name: "EPUB", localDestination: destination, metadataStore: store,
+            transferPolicy: .verbatim
+        )
+        let controller = DownloadController(session: session)
+        await controller.download(download)
+
+        XCTAssertTrue(download.isFinishedProcessing, download.failureMessage ?? "")
+        XCTAssertEqual(try Data(contentsOf: destination), DeliveryScenarioURLProtocol.epubBytes)
+        XCTAssertEqual(download.validInstalledArtifactReceipt()?.requestedSourceURL.absoluteString, url.absoluteString)
+        let remaining = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertFalse(remaining.contains(where: DownloadStagingPaths.isDownloadArtifact))
+
+        let inferred = Downloadable(
+            url: url, name: "Brotli", localDestination: destination, metadataStore: store
+        )
+        XCTAssertEqual(inferred.id, download.id)
+        await controller.download(inferred)
+        if case .completed(_, _, let error) = inferred.downloadProgress {
+            XCTAssertTrue(error is DownloadOperationConfigurationConflictError)
+        } else {
+            XCTFail("Expected incompatible transfer policy to be rejected")
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), DeliveryScenarioURLProtocol.epubBytes)
+    }
+
     func testPartialHTTPDownloadCannotReplaceTheExistingFile() async throws {
         let fixture = try fixture("partial", existing: true), recorder = DeliveryTerminalRecorder()
         let done = expectation(description: "Partial response rejected")
@@ -87,14 +144,16 @@ final class URLResourceDownloadDeliveryIntegrationTests: XCTestCase {
     }
 
     func testMislabeledPartialResponseDoesNotCreateTheLibraryDirectory() async throws {
-        let fixture = try fixture("mislabeled"), recorder = DeliveryTerminalRecorder()
+        let fixture = try fixture("mislabeled?sig=private%2Ftoken"), recorder = DeliveryTerminalRecorder()
         let done = expectation(description: "Range envelope rejected")
         let subscription = subscribe(fixture.task, recorder: recorder, completion: done)
         fixture.task.resume()
         await fulfillment(of: [done], timeout: 5)
         withExtendedLifetime(subscription) {}
         XCTAssertEqual(recorder.results.count, 1)
-        XCTAssertTrue(recorder.results.first?.error is DownloadResponseAdmissionError)
+        let error = try XCTUnwrap(recorder.results.first?.error as? DownloadResponseAdmissionError)
+        XCTAssertTrue(error.localizedDescription.contains("https://delivery.test/mislabeled"))
+        XCTAssertFalse(error.localizedDescription.contains("private%2Ftoken"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.destination.deletingLastPathComponent().path))
     }
 
@@ -280,7 +339,7 @@ final class URLResourceDownloadDeliveryIntegrationTests: XCTestCase {
     }
 
     func testHTTPErrorKeepsTheExistingRetryAfterContract() async throws {
-        let fixture = try fixture("retry"), recorder = DeliveryTerminalRecorder()
+        let fixture = try fixture("retry?sig=private%2Ftoken"), recorder = DeliveryTerminalRecorder()
         let done = expectation(description: "HTTP retry metadata")
         let subscription = subscribe(fixture.task, recorder: recorder, completion: done)
         fixture.task.resume()
@@ -290,6 +349,9 @@ final class URLResourceDownloadDeliveryIntegrationTests: XCTestCase {
         let error = try XCTUnwrap(recorder.results.first?.error as? URLResourceDownloadHTTPError)
         XCTAssertEqual(error.statusCode, 503)
         XCTAssertEqual(error.retryAfterSeconds, 7)
+        XCTAssertEqual(error.url?.absoluteString, "https://delivery.test/retry?sig=private%2Ftoken")
+        XCTAssertTrue(error.localizedDescription.contains("https://delivery.test/retry"))
+        XCTAssertFalse(error.localizedDescription.contains("private%2Ftoken"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.destination.path))
     }
 }

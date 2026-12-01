@@ -52,6 +52,17 @@ func downloadTransferProgress(
     return progress
 }
 
+/// Keep signed query parameters and credentials out of user-facing failures.
+func downloadErrorLocationDescription(_ url: URL?) -> String {
+    guard let url,
+          var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return "" }
+    components.user = nil
+    components.password = nil
+    components.query = nil
+    components.fragment = nil
+    return components.string.map { " for \($0)" } ?? ""
+}
+
 public struct URLResourceDownloadHTTPError: LocalizedError, Sendable {
     public let statusCode: Int
     public let url: URL?
@@ -65,10 +76,7 @@ public struct URLResourceDownloadHTTPError: LocalizedError, Sendable {
 
     public var errorDescription: String? {
         let status = HTTPURLResponse.localizedString(forStatusCode: statusCode)
-        var description = "HTTP \(statusCode) (\(status))"
-        if let url {
-            description += " for \(url.absoluteString)"
-        }
+        var description = "HTTP \(statusCode) (\(status))" + downloadErrorLocationDescription(url)
         if let retryAfterSeconds {
             let seconds = retryAfterSeconds.rounded(.towardZero)
             let formattedSeconds = Int(exactly: seconds).map(String.init) ?? String(seconds)
@@ -85,7 +93,7 @@ enum DownloadResponseAdmissionError: LocalizedError {
         switch self {
         case .unexpectedPartialResponse(let url):
             return "A partial response cannot be installed as a complete download"
-                + (url.map { " for \($0.absoluteString)" } ?? "") + "."
+                + downloadErrorLocationDescription(url) + "."
         }
     }
 }

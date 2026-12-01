@@ -373,6 +373,14 @@ public enum DownloadExecutionKind: Hashable, Sendable {
     )
 }
 
+/// Controls interpretation of the delivered file bytes.
+public enum DownloadTransferPolicy: Equatable, Sendable {
+    /// Treat a source URL ending in .br as a Brotli archive.
+    case inferFromSourceURL
+    /// Install the delivered file without archive decompression.
+    case verbatim
+}
+
 /// Immutable behavior that every descriptor sharing an operation key must
 /// agree on. Display names are intentionally excluded so callers may rename a
 /// download without creating a second operation.
@@ -382,13 +390,15 @@ public struct DownloadExecutionConfigurationSignature: Hashable, Sendable {
     public let preservedLocalArtifactDirectories: [URL]
     public let metadataCacheNamespace: String
     public let kind: DownloadExecutionKind
+    public let decompressesBrotli: Bool
 
     public init(
         mirrorURL: URL?,
         localDestinationChecksum: String?,
         preservedLocalArtifactDirectories: Set<URL>,
         metadataCacheNamespace: String,
-        kind: DownloadExecutionKind
+        kind: DownloadExecutionKind,
+        decompressesBrotli: Bool = false
     ) {
         self.mirrorURL = mirrorURL.map(DownloadOperationKey.standardizedSourceURL)
         self.localDestinationChecksum = Self.normalizedOptionalString(
@@ -402,6 +412,7 @@ public struct DownloadExecutionConfigurationSignature: Hashable, Sendable {
         )).sorted { $0.absoluteString < $1.absoluteString }
         self.metadataCacheNamespace = metadataCacheNamespace
         self.kind = kind
+        self.decompressesBrotli = decompressesBrotli
     }
 
     static func normalizedOptionalString(
@@ -444,6 +455,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     let mirrorURL: URL?
     public let name: String
     public let localDestination: URL
+    let decompressesBrotli: Bool
     /// If the file is compressed, this is the post-decompression checksum.
     public let localDestinationChecksum: String?
     /// Generated artifacts which belong to this download but are not the
@@ -487,7 +499,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
             metadataCacheNamespace: metadataStore.metadataCacheNamespace,
-            kind: .download
+            kind: .download,
+            decompressesBrotli: decompressesBrotli
         )
     }
 
@@ -598,12 +611,14 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         localDestinationChecksum: String? = nil,
         preservedLocalArtifactDirectories: Set<URL> = [],
         isFromBackgroundAssetsDownloader: Bool? = nil,
-        metadataStore: (any DownloadableMetadataStore)? = nil
+        metadataStore: (any DownloadableMetadataStore)? = nil,
+        transferPolicy: DownloadTransferPolicy = .inferFromSourceURL
     ) {
         self.url = url
         self.mirrorURL = mirrorURL
         self.name = name
         self.localDestination = localDestination
+        self.decompressesBrotli = transferPolicy == .inferFromSourceURL && url.pathExtension == "br"
         self.localDestinationChecksum = localDestinationChecksum
         self.preservedLocalArtifactDirectories = Set(
             preservedLocalArtifactDirectories.map(\.standardizedFileURL)
@@ -683,7 +698,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             return localDestinationChecksum != nil
                 || validInstalledArtifactReceipt() != nil
         }
-        return url.pathExtension == "br"
+        return decompressesBrotli
             && FileManager.default.fileExists(atPath: compressedFileURL.path)
     }
 
@@ -1043,7 +1058,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     @DownloadActor
     public func existsLocally() async -> Bool {
         FileManager.default.fileExists(atPath: localDestination.path)
-            || (url.pathExtension == "br" && FileManager.default.fileExists(atPath: compressedFileURL.path))
+            || (decompressesBrotli && FileManager.default.fileExists(atPath: compressedFileURL.path))
     }
 
     /// Validates an installed artifact away from the main actor. Callers that
@@ -1455,7 +1470,7 @@ private enum DownloadAttemptExecutionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .completedStateMissing(let url):
-            return "Download finished without a terminal state for \(url.absoluteString)"
+            return "Download finished without a terminal state" + downloadErrorLocationDescription(url)
         }
     }
 }
@@ -2278,7 +2293,7 @@ extension DownloadController {
 
 
         // Keep transferred bytes out of the installed location until the        // processing owner has checked size/checksum and completed import.
-        let transferDestination = download.url.pathExtension == "br"
+        let transferDestination = download.decompressesBrotli
             ? download.compressedTransferStagingURL(operationID: UUID())
             : download.uncompressedTransferStagingURL(operationID: UUID())
         activeTransferStagingURLs.insert(transferDestination)
@@ -2556,7 +2571,7 @@ extension DownloadController {
                     at: download.localDestination.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
-                let transferDestination = download.url.pathExtension == "br"
+                let transferDestination = download.decompressesBrotli
                     ? download.compressedTransferStagingURL(operationID: UUID())
                     : download.uncompressedTransferStagingURL(operationID: UUID())
                 activeTransferStagingURLs.insert(transferDestination)
@@ -3447,11 +3462,10 @@ extension DownloadController {
             )
         }
         let transferredCompressedFileURL = transferredFileURL.flatMap { url in
-            download.url.pathExtension == "br"
-                && url != download.localDestination ? url : nil
+            download.decompressesBrotli && url != download.localDestination ? url : nil
         }
         let compressedCandidateURL: URL?
-        if download.url.pathExtension == "br" {
+        if download.decompressesBrotli {
             compressedCandidateURL = transferredCompressedFileURL
                 ?? (FileManager.default.fileExists(
                     atPath: download.compressedFileURL.path

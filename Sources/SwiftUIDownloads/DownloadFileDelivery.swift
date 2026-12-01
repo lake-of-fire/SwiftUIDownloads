@@ -12,7 +12,7 @@ public enum URLResourceDownloadInstallError: LocalizedError {
         case let .destinationInstallFailed(destination, underlyingError):
             return "Unable to install download at \(destination.path): \(underlyingError.localizedDescription)"
         case let .completedWithoutDownloadedFile(url):
-            return "Download completed without producing a file for \(url.absoluteString)"
+            return "Download completed without producing a file" + downloadErrorLocationDescription(url)
         }
     }
 }
