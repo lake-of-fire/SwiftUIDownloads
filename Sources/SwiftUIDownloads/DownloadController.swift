@@ -1236,9 +1236,203 @@ private func decompressBrotliFile(at sourceURL: URL, to destinationURL: URL) thr
     try BrotliFileDecompressor.decompressFile(at: sourceURL, to: destinationURL)
 }
 
-public enum DownloadDirectory {
-    // TODO: Cache destinations
-    
+private final class DownloadDirectoryURLCache: @unchecked Sendable {
+    static let shared = DownloadDirectoryURLCache()
+
+    struct Key: Hashable {
+        let directory: DownloadDirectory
+        let configuredRoot: String?
+        let testAppGroupPath: String?
+    }
+
+    private let lock = NSLock()
+    private var resolvedURLs = [Key: URL]()
+    private var appGroupContainerURLs = [String: URL?]()
+    private var documentsBaseURL: URL?
+    private var appSupportBaseURL: URL?
+
+#if DEBUG
+    static let hasIsolatedUITestLaunchArg: Bool = ProcessInfo.processInfo.arguments.contains("--ui-test-isolated-data-root")
+    static let isRunningXCTest: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        || NSClassFromString("XCTestCase") != nil
+        || NSClassFromString("XCTest.XCTestCase") != nil
+
+    @inline(__always)
+    static func envValue(_ name: UnsafePointer<CChar>) -> String? {
+        guard let raw = getenv(name), raw[0] != 0 else { return nil }
+        return String(cString: raw)
+    }
+#endif
+
+    func resolvedURL(for directory: DownloadDirectory) -> URL {
+#if DEBUG
+        if Self.hasIsolatedUITestLaunchArg {
+            do {
+                if let isolatedURL = try directory.isolatedUITestDirectoryURL(
+                    arguments: ProcessInfo.processInfo.arguments,
+                    environment: ProcessInfo.processInfo.environment,
+                    temporaryDirectory: FileManager.default.temporaryDirectory
+                ) {
+                    return isolatedURL
+                }
+            } catch {
+                // A malformed isolated launch must never fall through to the
+                // developer's shared download data or a stale test override.
+                preconditionFailure("Invalid isolated UI-test download identity: \(error)")
+            }
+        }
+        let configuredRoot = Self.envValue("JVIDS_MANABI_DATA_ROOT")
+        let testAppGroupPath = Self.envValue("MANABI_TEST_APP_GROUP_DIR")
+        let key = Key(
+            directory: directory,
+            configuredRoot: configuredRoot,
+            testAppGroupPath: testAppGroupPath
+        )
+#else
+        let key = Key(
+            directory: directory,
+            configuredRoot: nil,
+            testAppGroupPath: nil
+        )
+#endif
+        lock.lock()
+        if let cached = resolvedURLs[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let url = computeURL(
+            for: directory,
+            configuredRoot: key.configuredRoot,
+            testAppGroupPath: key.testAppGroupPath
+        )
+        lock.lock()
+        if resolvedURLs.count >= 128 {
+            resolvedURLs.removeAll(keepingCapacity: true)
+        }
+        resolvedURLs[key] = url
+        lock.unlock()
+        return url
+    }
+
+    private func baseContainerURL(
+        searchPath: FileManager.SearchPathDirectory,
+        groupIdentifier: String?,
+        testAppGroupPath: String?
+    ) -> URL {
+#if DEBUG
+        if groupIdentifier != nil {
+            if let testAppGroupPath, !testAppGroupPath.isEmpty {
+                return URL(fileURLWithPath: testAppGroupPath, isDirectory: true)
+            }
+            if Self.isRunningXCTest {
+                return DownloadDirectory.defaultProcessScopedTestAppGroupURL
+            }
+        }
+#endif
+        if let groupIdentifier {
+            lock.lock()
+            let cachedEntry = appGroupContainerURLs[groupIdentifier]
+            lock.unlock()
+            if let cachedContainer = cachedEntry {
+                if let cachedContainer {
+                    return cachedContainer
+                }
+            } else {
+                let resolved = FileManager.default.containerURL(
+                    forSecurityApplicationGroupIdentifier: groupIdentifier
+                )
+                lock.lock()
+                appGroupContainerURLs.updateValue(resolved, forKey: groupIdentifier)
+                lock.unlock()
+                if let resolved {
+                    return resolved
+                }
+            }
+        }
+        lock.lock()
+        if searchPath == .documentDirectory, let cached = documentsBaseURL {
+            lock.unlock()
+            return cached
+        }
+        if searchPath == .applicationSupportDirectory, let cached = appSupportBaseURL {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = FileManager.default.urls(for: searchPath, in: .userDomainMask).first!
+        lock.lock()
+        if searchPath == .documentDirectory {
+            documentsBaseURL = resolved
+        } else if searchPath == .applicationSupportDirectory {
+            appSupportBaseURL = resolved
+        }
+        lock.unlock()
+        return resolved
+    }
+
+    private func computeURL(
+        for directory: DownloadDirectory,
+        configuredRoot: String?,
+        testAppGroupPath: String?
+    ) -> URL {
+#if DEBUG
+        if let configuredRoot, !configuredRoot.isEmpty {
+            var url = URL(fileURLWithPath: configuredRoot, isDirectory: true)
+            switch directory {
+            case .documents(let parentDirectoryName, let subdirectoryName, _),
+                 .appSupport(let parentDirectoryName, let subdirectoryName, _):
+                if let parentDirectoryName {
+                    url.appendPathComponent(parentDirectoryName, isDirectory: true)
+                }
+                if let subdirectoryName {
+                    url.appendPathComponent(subdirectoryName, isDirectory: true)
+                }
+            }
+            return url
+        }
+#endif
+        switch directory {
+        case .documents(
+            let parentDirectoryName,
+            let subdirectoryName,
+            let groupIdentifier
+        ):
+            let containerURL = baseContainerURL(
+                searchPath: .documentDirectory,
+                groupIdentifier: groupIdentifier,
+                testAppGroupPath: testAppGroupPath
+            )
+            var url = containerURL.appendingPathComponent("swiftui-downloads", isDirectory: true)
+            if let parentDirectoryName {
+                url = containerURL.appendingPathComponent(parentDirectoryName, isDirectory: true)
+            }
+            if let subdirectoryName {
+                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
+            }
+            return url
+
+        case .appSupport(let parentDirectoryName, let subdirectoryName, let groupIdentifier):
+            let containerURL = baseContainerURL(
+                searchPath: .applicationSupportDirectory,
+                groupIdentifier: groupIdentifier,
+                testAppGroupPath: testAppGroupPath
+            )
+            var url = containerURL
+            if let parentDirectoryName {
+                url = url.appendingPathComponent(parentDirectoryName, isDirectory: true)
+            }
+            if let subdirectoryName {
+                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
+            }
+            return url
+        }
+    }
+}
+
+public enum DownloadDirectory: Hashable, Sendable {
     case documents(
         parentDirectoryName: String?,
         subdirectoryName: String? = nil,
@@ -1252,82 +1446,7 @@ public enum DownloadDirectory {
     )
     
     public var directoryURL: URL {
-#if DEBUG
-        do {
-            if let isolatedURL = try isolatedUITestDirectoryURL(
-                arguments: ProcessInfo.processInfo.arguments,
-                environment: ProcessInfo.processInfo.environment,
-                temporaryDirectory: FileManager.default.temporaryDirectory
-            ) {
-                return isolatedURL
-            }
-        } catch {
-            // A malformed isolated launch must never fall through to the
-            // developer's shared download data or a stale test override.
-            preconditionFailure("Invalid isolated UI-test download identity: \(error)")
-        }
-        if let configuredRoot = ProcessInfo.processInfo.environment["JVIDS_MANABI_DATA_ROOT"],
-           !configuredRoot.isEmpty {
-            var url = URL(fileURLWithPath: configuredRoot, isDirectory: true)
-            switch self {
-            case .documents(let parentDirectoryName, let subdirectoryName, _),
-                 .appSupport(let parentDirectoryName, let subdirectoryName, _):
-                if let parentDirectoryName {
-                    url.appendPathComponent(parentDirectoryName, isDirectory: true)
-                }
-                if let subdirectoryName {
-                    url.appendPathComponent(subdirectoryName, isDirectory: true)
-                }
-            }
-            return url
-        }
-#endif
-        switch self {
-        case .documents(
-            let parentDirectoryName,
-            let subdirectoryName,
-            let groupIdentifier
-        ):
-            var containerURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            if let groupIdentifier = groupIdentifier, let sharedContainerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) {
-                containerURL = sharedContainerURL
-            }
-#if DEBUG
-            if let testAppGroupURL = Self.testAppGroupURL(groupIdentifier: groupIdentifier) {
-                containerURL = testAppGroupURL
-            }
-#endif
-            var url = containerURL.appendingPathComponent("swiftui-downloads", isDirectory: true)
-            
-            if let parentDirectoryName {
-                url = containerURL.appendingPathComponent(parentDirectoryName, isDirectory: true)
-            }
-            
-            if let subdirectoryName {
-                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
-            }
-            
-            return url
-            
-        case .appSupport(let parentDirectoryName, let subdirectoryName, let groupIdentifier):
-            var containerURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            if let groupIdentifier = groupIdentifier, let sharedContainerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) {
-                containerURL = sharedContainerURL
-            }
-#if DEBUG
-            if let testAppGroupURL = Self.testAppGroupURL(groupIdentifier: groupIdentifier) {
-                containerURL = testAppGroupURL
-            }
-#endif
-            var url = containerURL
-            if let parentDirectoryName {
-                url = url.appendingPathComponent(parentDirectoryName, isDirectory: true)
-            }
-            if let subdirectoryName {
-                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
-            }
-            return url
-        }
+        DownloadDirectoryURLCache.shared.resolvedURL(for: self)
     }
 
 #if DEBUG
@@ -1375,17 +1494,11 @@ public enum DownloadDirectory {
         return url
     }
 
-    private static func testAppGroupURL(groupIdentifier: String?) -> URL? {
-        guard groupIdentifier != nil else { return nil }
-        if let testAppGroupPath = ProcessInfo.processInfo.environment["MANABI_TEST_APP_GROUP_DIR"],
-           !testAppGroupPath.isEmpty {
-            return URL(fileURLWithPath: testAppGroupPath, isDirectory: true)
-        }
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            || NSClassFromString("XCTestCase") != nil
-            || NSClassFromString("XCTest.XCTestCase") != nil
-        guard isRunningTests else { return nil }
-        return URL(fileURLWithPath: "/tmp/manabi-reader-test-app-group", isDirectory: true)
+    fileprivate static var defaultProcessScopedTestAppGroupURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(
+            "manabi-reader-test-app-group-\(ProcessInfo.processInfo.processIdentifier)",
+            isDirectory: true
+        )
     }
 #endif
 }
@@ -2595,8 +2708,11 @@ extension DownloadController {
         }
 
         let allTasks = await session.allTasks
-        if allTasks.first(where: { $0.taskDescription == download.id.taskDescription }) != nil {
-            // Task exists.
+        if allTasks.first(where: {
+            $0.taskDescription == download.id.taskDescription
+                && ($0.state == .running || $0.state == .suspended)
+        }) != nil {
+            // Active task exists.
             return nil
         }
             
@@ -3941,6 +4057,12 @@ extension DownloadController {
                 if let importable = download as? ImportableDownloadable {
                     importable.lastImportError = error
                     importable.importStatusText = "Import failed"
+                } else {
+                    download.downloadProgress = .completed(
+                        destinationLocation: download.localDestination,
+                        etag: download.lastDownloadedETag,
+                        error: error
+                    )
                 }
                 self?.failedDownloads.insert(download)
                 self?.activeDownloads.remove(download)
