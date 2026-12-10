@@ -750,12 +750,20 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     }
 
     func hasProcessableLocalArtifact() -> Bool {
-        if FileManager.default.fileExists(atPath: localDestination.path) {
-            return localDestinationChecksum != nil
-                || validInstalledArtifactReceipt() != nil
-        }
-        return url.pathExtension == "br"
+        let localDestinationExists = FileManager.default.fileExists(atPath: localDestination.path)
+        let compressedArtifactExists = url.pathExtension == "br"
             && FileManager.default.fileExists(atPath: compressedFileURL.path)
+        if localDestinationChecksum != nil {
+            return localDestinationExists || compressedArtifactExists
+        }
+        switch installedArtifactReceiptValidationState() {
+        case .matched:
+            return localDestinationExists || compressedArtifactExists
+        case .transientError:
+            return false
+        case .missing, .mismatched:
+            return compressedArtifactExists
+        }
     }
 
     func validInstalledArtifactReceipt() -> InstalledArtifactReceipt? {
@@ -1054,9 +1062,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     fileprivate func ensureVerifiedChecksum(
         of candidateURL: URL
     ) throws -> ChecksumVerificationFileIdentity {
-        let initialAttributes = try FileManager.default.attributesOfItem(
-            atPath: candidateURL.path
-        )
+        let initialAttributes = try localFileAttributes(at: candidateURL)
         guard let initialIdentity = checksumVerificationFileIdentity(
             from: initialAttributes
         ) else {
@@ -1079,9 +1085,18 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         _ expectedIdentity: ChecksumVerificationFileIdentity,
         at fileURL: URL
     ) throws {
-        guard let currentAttributes = try? FileManager.default
-                .attributesOfItem(atPath: fileURL.path),
-              checksumVerificationFileIdentity(from: currentAttributes)
+        let currentAttributes: [FileAttributeKey: Any]
+        do {
+            currentAttributes = try localFileAttributes(at: fileURL)
+        } catch let error as DownloadLocalFileInspectionError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw DownloadableChecksumVerificationError
+                .fileChangedDuringVerification(fileURL)
+        }
+        guard checksumVerificationFileIdentity(from: currentAttributes)
                 == expectedIdentity else {
             throw DownloadableChecksumVerificationError
                 .fileChangedDuringVerification(fileURL)
@@ -1147,9 +1162,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         expectedChecksum: String,
         checkingCancellation: Bool = true
     ) throws {
-        let fileAttributes = try FileManager.default.attributesOfItem(
-            atPath: localDestination.path
-        )
+        let fileAttributes = try localFileAttributes(at: localDestination)
         guard let identity = checksumVerificationFileIdentity(from: fileAttributes) else {
             throw DownloadableChecksumVerificationError.emptyFile(
                 localDestination
@@ -1180,14 +1193,17 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             try Task.checkCancellation()
         }
         let data = try JSONEncoder().encode(marker)
-        try data.write(to: checksumVerificationMarkerURL, options: .atomic)
-        let currentAttributes = try FileManager.default.attributesOfItem(
-            atPath: localDestination.path
-        )
-        guard checksumVerificationFileIdentity(from: currentAttributes) == identity else {
+        try inspectLocalFile(
+            at: checksumVerificationMarkerURL,
+            preservingMissingFileError: false
+        ) {
+            try data.write(to: checksumVerificationMarkerURL, options: .atomic)
+        }
+        do {
+            try requireFileIdentity(identity, at: localDestination)
+        } catch let error as DownloadableChecksumVerificationError {
             try? FileManager.default.removeItem(at: checksumVerificationMarkerURL)
-            throw DownloadableChecksumVerificationError
-                .fileChangedDuringVerification(localDestination)
+            throw error
         }
         logReaderOptimizationDiagnostic(
             "download.checksum.markerWrite",
@@ -1964,6 +1980,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     private struct LifecycleTransitionState {
         var latestGeneration: UInt64 = 0
         var latestIntent: AppLifecycleIntent = .foreground
+        var latestBackgroundGeneration: UInt64 = 0
         var lastExecutedGeneration: UInt64 = 0
         var lastExecutedIntent: AppLifecycleIntent?
         var drainTask: Task<Void, Never>?
@@ -2133,7 +2150,11 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     ) -> Task<Void, Never> {
         lifecycleTransitionLock.lock()
         lifecycleTransitionState.latestGeneration &+= 1
+        let enqueuedGeneration = lifecycleTransitionState.latestGeneration
         lifecycleTransitionState.latestIntent = intent
+        if intent == .background {
+            lifecycleTransitionState.latestBackgroundGeneration = enqueuedGeneration
+        }
         let foregroundTaskToCancel = intent == .background
             ? lifecycleTransitionState.activeForegroundResumeTask
             : nil
@@ -2150,7 +2171,14 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         }
         lifecycleTransitionLock.unlock()
 
-        foregroundTaskToCancel?.cancel()
+        if let foregroundTaskToCancel {
+            foregroundTaskToCancel.cancel()
+            // Cancel other in-flight downloads, processors, and HEAD checks immediately
+            // on @DownloadActor rather than head-of-line blocking behind foreground recovery.
+            Task<Void, Never> { @DownloadActor [weak self] in
+                self?.cancelInFlightWorkImmediatelyForBackgroundIntent()
+            }
+        }
         return drainTask
     }
 
@@ -2211,6 +2239,9 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         lifecycleTransitionState.latestGeneration &+= 1
         let generation = lifecycleTransitionState.latestGeneration
         lifecycleTransitionState.latestIntent = intent
+        if intent == .background {
+            lifecycleTransitionState.latestBackgroundGeneration = generation
+        }
         lifecycleTransitionState.lastExecutedGeneration = generation
         let foregroundTaskToCancel = intent == .background
             ? lifecycleTransitionState.activeForegroundResumeTask
@@ -2230,15 +2261,49 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         lifecycleTransitionState.lastExecutedIntent = intent
     }
 
+    private func recordCompletedForegroundLifecycleIntent(
+        completedNormally: Bool,
+        forGeneration generation: UInt64
+    ) {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        if completedNormally,
+           lifecycleTransitionState.latestIntent == .foreground,
+           lifecycleTransitionState.latestBackgroundGeneration < generation {
+            // Coalesce follow-up foreground notifications (e.g. willEnterForeground followed
+            // immediately by didBecomeActive) that arrived while this recovery was running
+            // without any intervening background transition.
+            lifecycleTransitionState.lastExecutedIntent = .foreground
+            lifecycleTransitionState.lastExecutedGeneration = lifecycleTransitionState.latestGeneration
+        } else if lifecycleTransitionState.latestGeneration == generation {
+            lifecycleTransitionState.lastExecutedIntent = nil
+        }
+    }
+
+    @DownloadActor
+    private func cancelInFlightWorkImmediatelyForBackgroundIntent() {
+        guard currentLifecycleIntent() == .background else { return }
+        remoteModificationChecksPaused = true
+        remoteModificationGeneration &+= 1
+        let work = Array(downloadTasks.values) + Array(processingTasks.values)
+            + Array(checksumRecoveryTasks.values)
+        let remoteChecks = remoteModificationTasks.values.map(\.task)
+        work.forEach { $0.task.cancel() }
+        remoteChecks.forEach { $0.cancel() }
+    }
+
     @DownloadActor
     private func drainAppLifecycleTransitions() async {
         while let next = takeNextLifecycleTransition() {
-            let completedNormally: Bool
             switch next.intent {
             case .background:
-                completedNormally = await performBackgroundCancellation(
+                let completedNormally = await performBackgroundCancellation(
                     lifecycleGeneration: next.generation
                 ) && currentLifecycleState() == (next.generation, .background)
+                recordCompletedLifecycleIntent(
+                    completedNormally ? .background : nil,
+                    forGeneration: next.generation
+                )
             case .foreground:
                 let resumeTask = Task<Void, Never> { @DownloadActor [weak self] in
                     guard let self else { return }
@@ -2251,13 +2316,11 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
                 }
                 await resumeTask.value
                 clearActiveForegroundResumeTask()
-                completedNormally = !resumeTask.isCancelled
-                    && currentLifecycleState() == (next.generation, .foreground)
+                recordCompletedForegroundLifecycleIntent(
+                    completedNormally: !resumeTask.isCancelled,
+                    forGeneration: next.generation
+                )
             }
-            recordCompletedLifecycleIntent(
-                completedNormally ? next.intent : nil,
-                forGeneration: next.generation
-            )
         }
     }
 }
@@ -2402,18 +2465,8 @@ public extension DownloadController {
             )
             guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             if initiatedOrCompleted, download is ImportableDownloadable {
-                let hasActiveOrTerminalWork: Bool
-                if currentWork(for: download.id) != nil {
-                    hasActiveOrTerminalWork = true
-                } else {
-                    hasActiveOrTerminalWork = await MainActor.run {
-                        download.isActive
-                            || download.isFinishedProcessing
-                            || download.isFailed
-                    }
-                }
-                if hasActiveOrTerminalWork {
-                    _ = try? await download.awaitCompletionOrFailure()
+                if let activeWork = currentWork(for: download.id) {
+                    _ = await activeWork.completion.wait()
                 }
             }
         }
@@ -2687,6 +2740,16 @@ extension DownloadController {
     }
 
     @DownloadActor
+    private func validatePendingReceipt(
+        for download: Downloadable
+    ) -> InstalledArtifactReceiptValidationResult? {
+        guard let pendingReceipt = pendingInstalledArtifactReceipts[download.id] else {
+            return nil
+        }
+        return download.validateInstalledArtifact(pendingReceipt.receipt)
+    }
+
+    @DownloadActor
     private func inspectLocalArtifact(
         for download: Downloadable
     ) -> LocalArtifactValidationSnapshot {
@@ -2699,19 +2762,11 @@ extension DownloadController {
         if download.localDestinationChecksum != nil {
             let isAdmissible = localDestinationExists
                 && download.hasVerifiedLocalDestinationChecksumMarker()
-            var hasProcessable = false
+            var hasProcessable = localDestinationExists || compressedArtifactExists
             var hasTransientReceiptError = false
-            if localDestinationExists || compressedArtifactExists {
-                hasProcessable = true
-            } else if let pendingReceipt = pendingInstalledArtifactReceipts[download.id] {
-                switch download.validateInstalledArtifact(pendingReceipt.receipt) {
-                case .matched:
-                    hasProcessable = true
-                case .transientError:
-                    hasTransientReceiptError = true
-                case .missing, .mismatched:
-                    break
-                }
+            if !hasProcessable, let pendingResult = validatePendingReceipt(for: download) {
+                hasProcessable = pendingResult.isMatched
+                hasTransientReceiptError = pendingResult.isTransientError
             }
             return LocalArtifactValidationSnapshot(
                 receiptValidation: nil,
@@ -2724,31 +2779,16 @@ extension DownloadController {
         let receiptValidation = download.installedArtifactReceiptValidationState()
         let isAdmissible = receiptValidation.isMatched
         var hasTransientReceiptError = receiptValidation.isTransientError
-        var hasProcessable = false
-        if localDestinationExists {
-            if receiptValidation.isMatched {
+        var hasProcessable = localDestinationExists && receiptValidation.isMatched
+        if !hasProcessable, let pendingResult = validatePendingReceipt(for: download) {
+            if pendingResult.isMatched {
                 hasProcessable = true
-            } else if let pendingReceipt = pendingInstalledArtifactReceipts[download.id] {
-                switch download.validateInstalledArtifact(pendingReceipt.receipt) {
-                case .matched:
-                    hasProcessable = true
-                case .transientError:
-                    hasTransientReceiptError = true
-                case .missing, .mismatched:
-                    break
-                }
-            }
-        } else if compressedArtifactExists {
-            hasProcessable = true
-        } else if let pendingReceipt = pendingInstalledArtifactReceipts[download.id] {
-            switch download.validateInstalledArtifact(pendingReceipt.receipt) {
-            case .matched:
-                hasProcessable = true
-            case .transientError:
+            } else if pendingResult.isTransientError {
                 hasTransientReceiptError = true
-            case .missing, .mismatched:
-                break
             }
+        }
+        if !hasProcessable && !hasTransientReceiptError && compressedArtifactExists {
+            hasProcessable = true
         }
         return LocalArtifactValidationSnapshot(
             receiptValidation: receiptValidation,
@@ -2916,7 +2956,7 @@ extension DownloadController {
                 && importable?.deleteAfterImport == true
             // A prior assurance is not proof that installed bytes or derived
             // import state survived. Both must be ready for this fast path.
-            if importedWithoutRetainedSource {
+            if download.isFinishedProcessing && importedWithoutRetainedSource {
                 return true
             }
             if download.isFinishedProcessing && importIsComplete {
@@ -3349,19 +3389,31 @@ extension DownloadController {
     public func cancelInProgressDownloads(matchingSourceURL sourceURL: URL) async {
         let standardizedSourceURL = DownloadOperationKey.standardizedSourceURL(sourceURL)
         await cancelOwnedDownloadWork(matchingSourceURL: standardizedSourceURL)
-        let allTasks = await session.allTasks
-        for task in allTasks where task.taskDescription == standardizedSourceURL.absoluteString
-            || DownloadOperationKey(
-                taskDescription: task.taskDescription ?? ""
-            )?.sourceURL == standardizedSourceURL {
-            task.cancel()
+        await cancelUnownedSessionTasks { task in
+            task.taskDescription == standardizedSourceURL.absoluteString
+                || DownloadOperationKey(
+                    taskDescription: task.taskDescription ?? ""
+                )?.sourceURL == standardizedSourceURL
         }
     }
 
     @MainActor
     public func cancelAllInProgressDownloads() async {
         await cancelOwnedDownloadWork()
-        for task in await session.allTasks {
+        await cancelUnownedSessionTasks { _ in true }
+    }
+
+    @DownloadActor
+    private func cancelUnownedSessionTasks(
+        matching predicate: @Sendable (URLSessionTask) -> Bool
+    ) async {
+        let tasks = await session.allTasks
+        for task in tasks where predicate(task) {
+            if let taskDescription = task.taskDescription,
+               let key = DownloadOperationKey(taskDescription: taskDescription),
+               currentWork(for: key) != nil {
+                continue
+            }
             task.cancel()
         }
     }
@@ -3369,10 +3421,12 @@ extension DownloadController {
     @DownloadActor
     private func cancelOwnedDownloadWork(
         matching operationKey: DownloadOperationKey? = nil,
+        matchingKeys operationKeys: Set<DownloadOperationKey>? = nil,
         matchingSourceURL sourceURL: URL? = nil
     ) {
         let matches: (DownloadOperationKey) -> Bool = { key in
             (operationKey == nil || key == operationKey)
+                && (operationKeys == nil || operationKeys?.contains(key) == true)
                 && (sourceURL == nil || key.sourceURL == sourceURL)
         }
         let records = downloadTasks.filter { matches($0.key) }
@@ -3392,15 +3446,12 @@ extension DownloadController {
     func cancelInProgressDownloads(inApp: Bool = false, inDownloadExtension: Bool = false) async throws {
         if inApp {
             let assuredDownloadIDs = Set(assuredDownloads.map(\.id))
-            await cancelOwnedDownloadWork()
-            let allTasks = await session.allTasks
-            for task in allTasks.filter({ task in
+            await cancelOwnedDownloadWork(matchingKeys: assuredDownloadIDs)
+            await cancelUnownedSessionTasks { task in
                 guard let taskDescription = task.taskDescription,
                       let key = DownloadOperationKey(taskDescription: taskDescription)
                 else { return false }
                 return assuredDownloadIDs.contains(key)
-            }) {
-                task.cancel()
             }
         }
         if inDownloadExtension {
@@ -3457,10 +3508,8 @@ extension DownloadController {
     func resumeRecoverableDownloadsAfterForegrounding() async {
         let direct = beginDirectLifecycleIntent(.foreground)
         await performForegroundRecovery(lifecycleGeneration: direct.generation)
-        let completedNormally = !Task.isCancelled
-            && currentLifecycleState() == (direct.generation, .foreground)
-        recordCompletedLifecycleIntent(
-            completedNormally ? .foreground : nil,
+        recordCompletedForegroundLifecycleIntent(
+            completedNormally: !Task.isCancelled,
             forGeneration: direct.generation
         )
     }
@@ -3508,7 +3557,15 @@ extension DownloadController {
                     || importedWithoutRetainedSource) {
                     continue
                 }
-                if hasProcessableLocalArtifact {
+                if importedWithoutRetainedSource {
+                    do {
+                        try await markDownloadAsProcessed(download)
+                    } catch {
+                        if !Task.isCancelled && !isPausedForBackgrounding {
+                            await markDownloadCancelled(download, error: error)
+                        }
+                    }
+                } else if hasProcessableLocalArtifact {
                     await finishDownload(
                         download,
                         recordSuccessfulDownload: false
@@ -3521,11 +3578,19 @@ extension DownloadController {
                 continue
             }
 
-            guard hasRecoverableFile || state.isFailed || state.isActive || state.isFinishedDownloading else {
+            guard hasRecoverableFile || importedWithoutRetainedSource || state.isFailed || state.isActive || state.isFinishedDownloading else {
                 continue
             }
 
-            if hasProcessableLocalArtifact {
+            if importedWithoutRetainedSource {
+                do {
+                    try await markDownloadAsProcessed(download)
+                } catch {
+                    if !Task.isCancelled && !isPausedForBackgrounding {
+                        await markDownloadCancelled(download, error: error)
+                    }
+                }
+            } else if hasProcessableLocalArtifact {
                 await finishDownload(
                     download,
                     recordSuccessfulDownload: false
@@ -4056,7 +4121,7 @@ extension DownloadController {
             }
             return
         }
-        let initialReceiptValidation: InstalledArtifactReceiptValidationResult? = {
+        var initialReceiptValidation: InstalledArtifactReceiptValidationResult? = {
             guard transferredFileURL == nil,
                   download.localDestinationChecksum == nil else {
                 return nil
@@ -4091,10 +4156,52 @@ extension DownloadController {
                     fileSystemNumber: existingInstalledArtifactReceipt.fileSystemNumber,
                     fileSystemFileNumber: existingInstalledArtifactReceipt.fileSystemFileNumber
                 )
-                let identityStillMatches: Bool = if importable == nil {
-                    (try? download.requireFileIdentity(receiptIdentity, at: download.localDestination)) != nil
+                let identityStillMatches: Bool
+                let revalidationError: Error?
+                if importable == nil {
+                    do {
+                        try download.requireFileIdentity(receiptIdentity, at: download.localDestination)
+                        identityStillMatches = true
+                        revalidationError = nil
+                    } catch let inspectionError as DownloadLocalFileInspectionError {
+                        identityStillMatches = false
+                        revalidationError = inspectionError
+                    } catch is CancellationError {
+                        identityStillMatches = false
+                        revalidationError = CancellationError()
+                    } catch {
+                        identityStillMatches = false
+                        revalidationError = nil
+                    }
                 } else {
-                    download.installedArtifactMatches(existingInstalledArtifactReceipt)
+                    switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
+                    case .matched:
+                        identityStillMatches = true
+                        revalidationError = nil
+                    case .transientError(let underlyingError):
+                        identityStillMatches = false
+                        revalidationError = underlyingError is CancellationError
+                            ? underlyingError
+                            : DownloadLocalFileInspectionError(
+                                url: download.localDestination,
+                                underlyingError: underlyingError
+                            )
+                    case .missing, .mismatched:
+                        identityStillMatches = false
+                        revalidationError = nil
+                    }
+                }
+                if let revalidationError {
+                    if revalidationError is CancellationError {
+                        await markDownloadCancelled(download, error: revalidationError)
+                    } else {
+                        await publishProcessingFailure(
+                            revalidationError,
+                            for: download,
+                            statusText: "Unable to inspect download"
+                        )
+                    }
+                    return
                 }
                 if identityStillMatches {
                     try? FileManager.default.removeItemIfPresent(
@@ -4115,18 +4222,55 @@ extension DownloadController {
                             await markDownloadCancelled(download, error: error)
                         } else {
                             await publishProcessingFailure(error, for: download,
-                                statusText: "Download changed before completion")
+                                statusText: error is DownloadLocalFileInspectionError
+                                    ? "Unable to inspect download"
+                                    : "Download changed before completion")
                         }
                     }
                     checksumRedownloadAttempted.remove(download.id)
                     return
                 }
+                // File identity no longer matches after suspension; discard stale validation.
+                initialReceiptValidation = nil
+            } else {
+                if importable != nil {
+                    // `importable.isImported()` suspended; require fresh validation below.
+                    initialReceiptValidation = nil
+                }
+                if Task.isCancelled || processingTasks[download.id]?.id != processingTaskID {
+                    if processingTasks[download.id]?.id == processingTaskID {
+                        await markDownloadCancelled(download)
+                    }
+                    return
+                }
+                if !importIsComplete {
+                    switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
+                    case .matched:
+                        // A completed installed receipt supersedes any leftover transfer
+                        // archive, but the importer must rerun if its derived state is gone.
+                        try? FileManager.default.removeItemIfPresent(
+                            at: download.compressedFileURL
+                        )
+                    case .transientError(let underlyingError):
+                        if underlyingError is CancellationError {
+                            await markDownloadCancelled(download, error: underlyingError)
+                        } else {
+                            await publishProcessingFailure(
+                                DownloadLocalFileInspectionError(
+                                    url: download.localDestination,
+                                    underlyingError: underlyingError
+                                ),
+                                for: download,
+                                statusText: "Unable to inspect download"
+                            )
+                        }
+                        return
+                    case .missing, .mismatched:
+                        // Keep any `.br` archive so recovery can re-decompress it below.
+                        break
+                    }
+                }
             }
-            // A completed installed receipt supersedes any leftover transfer
-            // archive, but the importer must rerun if its derived state is gone.
-            try? FileManager.default.removeItemIfPresent(
-                at: download.compressedFileURL
-            )
         }
         let transferredCompressedFileURL = transferredFileURL.flatMap { url in
             download.url.pathExtension == "br"
@@ -4717,6 +4861,10 @@ extension DownloadController {
             }
             do {
                 try download.requireFileIdentity(identity, at: receipt.destinationURL)
+            } catch let inspectionError as DownloadLocalFileInspectionError {
+                throw inspectionError
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw DownloadFinalCompletionSourceChanged(url: receipt.destinationURL)
             }
