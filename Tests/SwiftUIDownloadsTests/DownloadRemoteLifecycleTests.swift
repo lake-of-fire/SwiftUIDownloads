@@ -397,17 +397,20 @@ private final class FailOnceReceiptMetadataStore: DownloadableMetadataStore, @un
     private let lock = NSLock()
     private var remainingReceiptSaveFailures: Int
     private let onSaveMetadata: (@Sendable () -> Void)?
+    private let onSaveReceipt: (@Sendable () -> Void)?
 
     var metadataCacheNamespace: String { backing.metadataCacheNamespace }
 
     init(
         backing: UserDefaultsDownloadableMetadataStore,
         initialReceiptSaveFailures: Int = 1,
-        onSaveMetadata: (@Sendable () -> Void)? = nil
+        onSaveMetadata: (@Sendable () -> Void)? = nil,
+        onSaveReceipt: (@Sendable () -> Void)? = nil
     ) {
         self.backing = backing
         self.remainingReceiptSaveFailures = initialReceiptSaveFailures
         self.onSaveMetadata = onSaveMetadata
+        self.onSaveReceipt = onSaveReceipt
     }
 
     func lastDownloadedETag(for url: URL) -> String? { backing.lastDownloadedETag(for: url) }
@@ -479,6 +482,7 @@ private final class FailOnceReceiptMetadataStore: DownloadableMetadataStore, @un
             sourceURL: sourceURL,
             destinationURL: destinationURL
         )
+        onSaveReceipt?()
     }
 
     func removeInstalledArtifactReceipt(sourceURL: URL, destinationURL: URL) throws {
@@ -2948,5 +2952,323 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertFalse(recoveredState.1)
         XCTAssertNotNil(download.validInstalledArtifactReceipt())
     }
+
+#if DEBUG
+    func testRapidBackgroundForegroundSequenceAfterCancelledRecoveryDoesNotDropNextForeground() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-bg-fg-bg-fg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+
+        // Gen 1 (bg) -> Gen 2 (fg): establish a normally completed foreground intent.
+        await controller.cancelLongRunningWorkForBackgrounding()
+        await controller.enqueueAppLifecycleTransition(.foreground).value
+        let pausedAfterGen2 = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterGen2)
+
+        let gen4Entered = expectation(description: "gen 4 foreground recovery entered isImported")
+        let gen4Gate = LifecycleRecoveryTestGate()
+        let isImportedCalls = HEADRequestCounter()
+        let download = ImportableDownloadable(
+            url: URL(string: "https://rapid-bg-fg-bg-fg.test/item.bin")!,
+            name: "Rapid BG-FG-BG-FG Importable",
+            localDestination: root.appendingPathComponent("item.bin"),
+            deleteAfterImport: true,
+            isImported: {
+                isImportedCalls.recordRequest()
+                if isImportedCalls.requestCount == 1 {
+                    gen4Entered.fulfill()
+                    await gen4Gate.wait()
+                }
+                return true
+            },
+            importHandler: { _, _ in }
+        )
+        await MainActor.run {
+            download.isFailed = true
+            download.isFinishedProcessing = false
+            controller.assuredDownloads.insert(download)
+        }
+
+        // Gen 3 (bg) held while Gen 4 (fg) arrives: Gen 3 unwinds with latestGeneration != 3.
+        let gen3Captured = expectation(description: "gen 3 background drain captured work")
+        let gen3Gate = BackgroundHEADDrainGate()
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = {
+                gen3Captured.fulfill()
+                await gen3Gate.wait()
+            }
+        }.value
+
+        controller.enqueueAppLifecycleTransition(.background)
+        await fulfillment(of: [gen3Captured], timeout: 3)
+
+        // Clear the hook before releasing Gen 3 so any subsequent background drain is not held.
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = nil
+        }.value
+        controller.enqueueAppLifecycleTransition(.foreground)
+        await gen3Gate.release()
+
+        // Wait until Gen 4 is suspended mid-recovery inside isImported.
+        await fulfillment(of: [gen4Entered], timeout: 3)
+
+        // Synchronously enqueue Gen 5 (bg, cancels Gen 4) followed immediately by Gen 6 (fg).
+        controller.enqueueAppLifecycleTransition(.background)
+        let gen6Drain = controller.enqueueAppLifecycleTransition(.foreground)
+
+        await gen4Gate.release()
+        await gen6Drain.value
+
+        XCTAssertEqual(
+            isImportedCalls.requestCount,
+            2,
+            "Gen 6 foreground recovery must still execute after Gen 4 is cancelled mid-recovery"
+        )
+        let recoveredState = await MainActor.run {
+            (download.isFinishedProcessing, download.isFailed, controller.finishedDownloads.contains(download))
+        }
+        XCTAssertTrue(recoveredState.0)
+        XCTAssertFalse(recoveredState.1)
+        XCTAssertTrue(recoveredState.2)
+        let pausedAfterGen6 = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterGen6)
+
+        // Duplicate follow-up foreground with no intervening background must still coalesce.
+        await controller.enqueueAppLifecycleTransition(.foreground).value
+        XCTAssertEqual(
+            isImportedCalls.requestCount,
+            2,
+            "Duplicate foreground after completed recovery with no intervening background must still coalesce"
+        )
+    }
+#endif
+
+    func testTransientInspectionFailureAfterReceiptSaveQueuesMetadataRetry() async throws {
+#if canImport(Darwin)
+        try XCTSkipIf(geteuid() == 0, "chmod 000 does not block directory stat when running as root")
+#endif
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-receipt-inspect-retry-\(UUID().uuidString)", isDirectory: true)
+        let artifactDir = root.appendingPathComponent("artifact-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifactDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: artifactDir.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let suiteName = "receipt-inspect-retry-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("receipt-inspection-retry-payload".utf8)
+        let destination = artifactDir.appendingPathComponent("artifact.bin")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://receipt-inspect-retry.test/artifact.bin"))
+        let backingStore = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        final class ReceiptSaveHookFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var armed = true
+            func consume() -> Bool {
+                lock.withLock {
+                    guard armed else { return false }
+                    armed = false
+                    return true
+                }
+            }
+        }
+        let lockFlag = ReceiptSaveHookFlag()
+        let store = FailOnceReceiptMetadataStore(
+            backing: backingStore,
+            initialReceiptSaveFailures: 0,
+            onSaveReceipt: {
+                if lockFlag.consume() {
+                    try? FileManager.default.setAttributes(
+                        [.posixPermissions: 0o000],
+                        ofItemAtPath: artifactDir.path
+                    )
+                }
+            }
+        )
+        let download = ImportableDownloadable(
+            url: source,
+            name: "Receipt Inspection Retry Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+        let expectedModifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Receipt save succeeds, then post-save localFileAttributes hits a transient stat failure.
+        await controller.finishDownload(
+            download,
+            etag: "\"etag-1\"",
+            remoteModifiedAt: expectedModifiedAt,
+            updatesRemoteModifiedAt: true
+        )
+
+        let midState = await MainActor.run {
+            (
+                download.isFailed,
+                download.importStatusText,
+                download.lastImportError?.localizedDescription,
+                download.lastDownloadedETag,
+                download.lastDownloaded
+            )
+        }
+        XCTAssertTrue(midState.0)
+        XCTAssertEqual(midState.1, "Unable to inspect download")
+        XCTAssertTrue(
+            midState.2?.contains("Unable to inspect local file") == true,
+            "Expected transient inspection error, got: \(String(describing: midState.2))"
+        )
+        XCTAssertNil(midState.3, "Metadata must not have been published before retry")
+        XCTAssertNil(midState.4)
+
+        // Restore directory permissions and retry with recordSuccessfulDownload: false.
+        // Because completionMetadataRetryDownloadIDs was queued, the pending successfulDownloadMetadata
+        // must be persisted rather than silently dropped on the fast path.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: artifactDir.path)
+        await controller.finishDownload(download, recordSuccessfulDownload: false)
+
+        let recoveredState = await MainActor.run {
+            (
+                download.isFinishedProcessing,
+                download.isFailed,
+                download.lastDownloadedETag,
+                download.lastDownloaded,
+                download.lastModifiedAt,
+                download.lastCheckedETagAt
+            )
+        }
+        XCTAssertTrue(recoveredState.0)
+        XCTAssertFalse(recoveredState.1)
+        XCTAssertEqual(recoveredState.2, "\"etag-1\"", "Queued metadata retry must preserve successfulDownloadMetadata etag")
+        XCTAssertNotNil(recoveredState.3, "Queued metadata retry must preserve lastDownloaded")
+        XCTAssertEqual(recoveredState.4, expectedModifiedAt)
+        XCTAssertNotNil(recoveredState.5, "Queued metadata retry must preserve lastCheckedETagAt")
+
+        let persistedMetadata = try backingStore.loadMetadata(sourceURL: source, destinationURL: destination)
+        XCTAssertEqual(persistedMetadata.lastDownloadedETag, "\"etag-1\"")
+        XCTAssertNotNil(persistedMetadata.lastDownloadedAt)
+        XCTAssertEqual(persistedMetadata.lastModifiedAt, expectedModifiedAt)
+        XCTAssertNotNil(persistedMetadata.lastCheckedETagAt)
+        XCTAssertNotNil(download.validInstalledArtifactReceipt())
+    }
+
+#if DEBUG
+    func testFastPathImportableFileSystemNumberDriftRefreshesReceiptBeforeStrictCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-fastpath-fs-drift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "fastpath-fs-drift-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("fastpath-importable-fs-drift-payload".utf8)
+        let destination = root.appendingPathComponent("artifact.bin")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://fastpath-fs-drift.test/artifact.bin"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let setupController = DownloadController(session: session)
+        let setupDownload = ImportableDownloadable(
+            url: source,
+            name: "Initial Fast-Path Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+        await setupController.finishDownload(
+            setupDownload,
+            etag: "\"etag-1\"",
+            updatesRemoteModifiedAt: true
+        )
+        let originalReceipt = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+        let originalFileSystemNumber = try XCTUnwrap(originalReceipt.fileSystemNumber)
+
+        final class FileSystemNumberDeltaBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var delta: UInt64 = 0
+            func set(_ newValue: UInt64) { lock.withLock { delta = newValue } }
+            func current() -> UInt64 { lock.withLock { delta } }
+        }
+        let deltaBox = FileSystemNumberDeltaBox()
+        let importCounter = HEADRequestCounter()
+        let fastPathController = DownloadController(session: session)
+        let fastPathDownload = ImportableDownloadable(
+            url: source,
+            name: "Fast-Path Drift Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: {
+                // Simulate fileSystemNumber (st_dev) shifting while suspended in isImported().
+                deltaBox.set(17)
+                return true
+            },
+            importHandler: { _, _ in
+                importCounter.recordRequest()
+            }
+        )
+
+        await DownloadController.$fileSystemNumberTransform.withValue({ raw in
+            raw.map { $0 &+ deltaBox.current() }
+        }) {
+            await fastPathController.finishDownload(
+                fastPathDownload,
+                recordSuccessfulDownload: false
+            )
+        }
+
+        XCTAssertEqual(importCounter.requestCount, 0, "Drifted fast-path importable must not re-run importer")
+        let finalState = await MainActor.run {
+            (
+                fastPathDownload.isFinishedProcessing,
+                fastPathDownload.isFailed,
+                fastPathController.finishedDownloads.contains(fastPathDownload)
+            )
+        }
+        XCTAssertTrue(finalState.0)
+        XCTAssertFalse(
+            finalState.1,
+            "Fast-path importable completion must refresh drifted fileSystemNumber before strict completion"
+        )
+        XCTAssertTrue(finalState.2)
+        let persisted = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+        XCTAssertEqual(
+            persisted.fileSystemNumber,
+            originalFileSystemNumber &+ 17,
+            "Fast-path importable completion must persist the refreshed fileSystemNumber"
+        )
+    }
+#endif
 
 }
