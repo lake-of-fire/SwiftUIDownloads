@@ -2209,7 +2209,7 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         try payload.write(to: destination)
         let expectedFileSystemNumber = (
             try FileManager.default.attributesOfItem(atPath: destination.path)[.systemNumber] as? NSNumber
-        )?.intValue
+        )?.uint64Value
         let source = try XCTUnwrap(URL(string: "https://swiftui-downloads-pending-drift.test/archive.bin"))
         let backingStore = UserDefaultsDownloadableMetadataStore(
             userDefaults: defaults,
