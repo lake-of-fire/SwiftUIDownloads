@@ -1986,7 +1986,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     @DownloadActor
     func simulatePendingInstalledArtifactReceiptFileSystemNumberDrift(
         for download: Downloadable,
-        delta: Int = 7
+        delta: UInt64 = 7
     ) -> Bool {
         guard let pending = pendingInstalledArtifactReceipts[download.id] else {
             return false
