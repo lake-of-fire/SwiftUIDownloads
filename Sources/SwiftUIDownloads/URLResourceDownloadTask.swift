@@ -34,6 +34,7 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
     let downloadTask: URLSessionDownloadTask
     private let delivery = DownloadFileDelivery()
     private let resumeLock = NSLock()
+    private let delegateLock = NSLock()
     private var didResume = false
     private var nativeDelegate: DownloadTaskDelegate?
 
@@ -77,7 +78,9 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
         if publishCancellationIfNeeded() { return }
 
         let nativeDelegate = DownloadTaskDelegate(owner: self)
+        delegateLock.lock()
         self.nativeDelegate = nativeDelegate
+        delegateLock.unlock()
         downloadTask.delegate = nativeDelegate
         didInstallDelegate?()
         if publishCancellationIfNeeded() { return }
@@ -107,7 +110,11 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
 
     private func publish(_ terminal: DownloadFileDelivery.TerminalResult?) {
         guard let terminal else { return }
-        nativeDelegate?.releaseOwner()
+        delegateLock.lock()
+        let delegate = nativeDelegate
+        nativeDelegate = nil
+        delegateLock.unlock()
+        delegate?.releaseOwner()
         // The result and response metadata are committed before calling any
         // subscriber. Never invoke publishers while holding the delivery lock.
         subject.send(.completed(
@@ -127,6 +134,7 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
 /// delegate forwards weakly after the unique terminal owner releases its
 /// active-operation lease; a transfer remains alive even if its caller drops it.
 private final class DownloadTaskDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let ownerLock = NSLock()
     private weak var owner: URLResourceDownloadTask?
     // Initialized before native activation and released only by the single
     // DownloadFileDelivery terminal winner. Callbacks route through weak owner.
@@ -139,7 +147,11 @@ private final class DownloadTaskDelegate: NSObject, URLSessionDownloadDelegate, 
     }
 
     func releaseOwner() {
+        ownerLock.lock()
+        let released = retainedOwner
         retainedOwner = nil
+        ownerLock.unlock()
+        _ = released
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
