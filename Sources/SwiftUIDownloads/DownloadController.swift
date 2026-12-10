@@ -41,10 +41,17 @@ fileprivate func checksumVerificationFileIdentity(
           let modificationDate = fileAttributes[.modificationDate] as? Date else {
         return nil
     }
+    let rawFileSystemNumber = (fileAttributes[.systemNumber] as? NSNumber)?.uint64Value
+#if DEBUG
+    let fileSystemNumber = DownloadController.fileSystemNumberTransform?(rawFileSystemNumber)
+        ?? rawFileSystemNumber
+#else
+    let fileSystemNumber = rawFileSystemNumber
+#endif
     return ChecksumVerificationFileIdentity(
         fileSize: fileSize,
         modificationTimeIntervalSince1970: modificationDate.timeIntervalSince1970,
-        fileSystemNumber: (fileAttributes[.systemNumber] as? NSNumber)?.uint64Value,
+        fileSystemNumber: fileSystemNumber,
         fileSystemFileNumber: (fileAttributes[.systemFileNumber] as? NSNumber)?.uint64Value
     )
 }
@@ -77,10 +84,12 @@ private func sha1Checksum(for fileURL: URL) throws -> String {
     let readObserver = DownloadController.checksumReadObserver
     var isFirstRead = true
     var hasher = Insecure.SHA1()
-    while autoreleasepool(invoking: {
+    while try autoreleasepool(invoking: {
         guard !Task.isCancelled else { return false }
-        let data = fileHandle.readData(ofLength: 64 * 1024)
-        guard !data.isEmpty else { return false }
+        guard let data = try fileHandle.read(upToCount: 64 * 1024),
+              !data.isEmpty else {
+            return false
+        }
         hasher.update(data: data)
         if isFirstRead {
             isFirstRead = false
@@ -98,10 +107,12 @@ private func sha256Checksum(for fileURL: URL) throws -> String {
     defer { try? fileHandle.close() }
 
     var hasher = SHA256()
-    while autoreleasepool(invoking: {
+    while try autoreleasepool(invoking: {
         guard !Task.isCancelled else { return false }
-        let data = fileHandle.readData(ofLength: 64 * 1024)
-        guard !data.isEmpty else { return false }
+        guard let data = try fileHandle.read(upToCount: 64 * 1024),
+              !data.isEmpty else {
+            return false
+        }
         hasher.update(data: data)
         return true
     }) {}
@@ -1891,6 +1902,9 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     // Scoped checksum-worker interception for cancellation behavior tests.
     // Called once per SHA-1 hash; never a process-global replacement.
     @TaskLocal static var checksumReadObserver: (@Sendable () -> Void)?
+#if DEBUG
+    @TaskLocal static var fileSystemNumberTransform: (@Sendable (UInt64?) -> UInt64?)?
+#endif
 
     public let objectWillChange = ObservableObjectPublisher()
     
@@ -2207,12 +2221,14 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         let intent = state.latestIntent
         if intent == .foreground,
            state.lastExecutedIntent == .foreground,
-           !remoteModificationChecksPaused {
+           !remoteModificationChecksPaused,
+           state.latestBackgroundGeneration <= state.lastExecutedGeneration {
             lifecycleTransitionState.lastExecutedGeneration = generation
             lifecycleTransitionState.drainTask = nil
             return nil
         }
         lifecycleTransitionState.lastExecutedGeneration = generation
+        lifecycleTransitionState.lastExecutedIntent = nil
         return (generation, intent)
     }
 
@@ -2243,6 +2259,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
             lifecycleTransitionState.latestBackgroundGeneration = generation
         }
         lifecycleTransitionState.lastExecutedGeneration = generation
+        lifecycleTransitionState.lastExecutedIntent = nil
         let foregroundTaskToCancel = intent == .background
             ? lifecycleTransitionState.activeForegroundResumeTask
             : nil
@@ -2275,7 +2292,9 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
             // without any intervening background transition.
             lifecycleTransitionState.lastExecutedIntent = .foreground
             lifecycleTransitionState.lastExecutedGeneration = lifecycleTransitionState.latestGeneration
-        } else if lifecycleTransitionState.latestGeneration == generation {
+        } else if !completedNormally
+                    || lifecycleTransitionState.latestBackgroundGeneration >= generation
+                    || lifecycleTransitionState.latestGeneration == generation {
             lifecycleTransitionState.lastExecutedIntent = nil
         }
     }
@@ -4156,6 +4175,7 @@ extension DownloadController {
                     fileSystemNumber: existingInstalledArtifactReceipt.fileSystemNumber,
                     fileSystemFileNumber: existingInstalledArtifactReceipt.fileSystemFileNumber
                 )
+                var validatedFastPathReceipt = existingInstalledArtifactReceipt
                 let identityStillMatches: Bool
                 let revalidationError: Error?
                 if importable == nil {
@@ -4175,7 +4195,8 @@ extension DownloadController {
                     }
                 } else {
                     switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
-                    case .matched:
+                    case .matched(let validatedReceipt):
+                        validatedFastPathReceipt = validatedReceipt
                         identityStillMatches = true
                         revalidationError = nil
                     case .transientError(let underlyingError):
@@ -4204,15 +4225,22 @@ extension DownloadController {
                     return
                 }
                 if identityStillMatches {
+                    let finalFastPathReceipt = validatedFastPathReceipt
                     try? FileManager.default.removeItemIfPresent(
                         at: download.compressedFileURL
                     )
                     do {
+                        if finalFastPathReceipt != existingInstalledArtifactReceipt {
+                            try download.persistInstalledArtifactReceipt(finalFastPathReceipt)
+                        }
                         await MainActor.run {
-                            download.fileSize = existingInstalledArtifactReceipt.byteCount
+                            download.fileSize = finalFastPathReceipt.byteCount
                         }
                         try await publishSuccessfulCompletion(download,
-                            requiringInstalledArtifact: existingInstalledArtifactReceipt)
+                            requiringInstalledArtifact: finalFastPathReceipt)
+                        if !completionMetadataRetryDownloadIDs.contains(download.id) {
+                            pendingInstalledArtifactReceipts[download.id] = nil
+                        }
                         clearDownloadStatusObservers(forDownloadID: download.id)
                     } catch {
                         // Final rejection settles this owner without deleting the
@@ -4224,7 +4252,9 @@ extension DownloadController {
                             await publishProcessingFailure(error, for: download,
                                 statusText: error is DownloadLocalFileInspectionError
                                     ? "Unable to inspect download"
-                                    : "Download changed before completion")
+                                    : error is DownloadMetadataPersistenceError
+                                        ? "Saving download metadata failed"
+                                        : "Download changed before completion")
                         }
                     }
                     checksumRedownloadAttempted.remove(download.id)
@@ -4682,6 +4712,21 @@ extension DownloadController {
                     await markDownloadCancelled(download)
                 } else {
                     await publishProcessingFailure(error, for: download)
+                }
+                return
+            }
+            if error is DownloadLocalFileInspectionError,
+               pendingInstalledArtifactReceipts[download.id]?.successfulDownloadMetadata != nil {
+                completionMetadataRetryDownloadIDs.insert(download.id)
+                if Task.isCancelled
+                    || processingTasks[download.id]?.id != processingTaskID {
+                    await markDownloadCancelled(download)
+                } else {
+                    await publishProcessingFailure(
+                        error,
+                        for: download,
+                        statusText: "Unable to inspect download"
+                    )
                 }
                 return
             }
