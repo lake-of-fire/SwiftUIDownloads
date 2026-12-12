@@ -2914,8 +2914,8 @@ extension DownloadController {
                     || importedWithoutRetainedSource {
                     continue
                 }
-                if hasRecoverableFile {
-                    await finishDownload(download)
+                if hasProcessableLocalArtifact {
+                    await finishDownload(download, recordSuccessfulDownload: false)
                 } else {
                     await self.download(download)
                 }

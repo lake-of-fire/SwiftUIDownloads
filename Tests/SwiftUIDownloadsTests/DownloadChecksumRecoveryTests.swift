@@ -2569,6 +2569,55 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
     }
 
+    func testForegroundRecoveryDoesNotReceiptForeignChecksumlessArtifact() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "download-foreground-revalidation-\(UUID().uuidString)", isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let expectedPayload = Data("verified-artifact".utf8)
+        let destination = directory.appendingPathComponent("artifact.bin")
+        let download = Downloadable(
+            url: URL(string: "https://download-foreground.test/\(UUID().uuidString).bin")!,
+            name: "Foreground artifact",
+            localDestination: destination
+        )
+        await MainActor.run { download.shouldCheckForUpdates = false }
+        let attempts = ChecksumRecoveryAttemptExecutor(payload: expectedPayload)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session, attemptExecutor: { download, session in
+            try await attempts.execute(download: download, session: session)
+        })
+
+        await controller.ensureDownloaded(download: download)
+        let initialAttempts = await attempts.recordedAttemptCount()
+        XCTAssertEqual(initialAttempts, 1)
+        XCTAssertTrue(download.isReadyForImmediateLocalRead())
+
+        // Keep the assured descriptor and its finished state alive across an external replacement.
+        try Data("foreign-artifact".utf8).write(to: destination, options: .atomic)
+        XCTAssertFalse(download.isReadyForImmediateLocalRead())
+        await controller.resumeRecoverableDownloadsAfterForegrounding()
+
+        let recoveredAttempts = await attempts.recordedAttemptCount()
+        XCTAssertEqual(recoveredAttempts, 2)
+        XCTAssertEqual(try Data(contentsOf: destination), expectedPayload)
+        XCTAssertTrue(download.isReadyForImmediateLocalRead())
+        let state = await MainActor.run {
+            (download.isFinishedProcessing, download.isFailed,
+             controller.finishedDownloads.contains(download))
+        }
+        XCTAssertTrue(state.0)
+        XCTAssertFalse(state.1)
+        XCTAssertTrue(state.2)
+
+        await controller.resumeRecoverableDownloadsAfterForegrounding()
+        let unchangedAttempts = await attempts.recordedAttemptCount()
+        XCTAssertEqual(unchangedAttempts, 2)
+    }
+
     func testImportedButRetainedSourceStillRevalidatesAssuredInstall() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "swiftui-downloads-retained-import-\(UUID().uuidString)", isDirectory: true
