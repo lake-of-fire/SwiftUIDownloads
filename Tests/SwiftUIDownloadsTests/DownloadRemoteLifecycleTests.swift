@@ -4190,6 +4190,261 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), updatedPayload)
     }
 
+    func testCancellingDownloadCancelsPendingDeferredSilentUpdateTask() async throws {
+        let directoryName = "swiftui-downloads-cancel-deferred-\(UUID().uuidString)"
+        let directory = DownloadDirectory.documents(
+            parentDirectoryName: directoryName,
+            groupIdentifier: nil
+        )
+        let root = directory.directoryURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "cancel-deferred-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let originalPayload = Data("v1-installed-cancel-deferred".utf8)
+        let destination = root.appendingPathComponent("animcjk.tar")
+        try originalPayload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://cancel-deferred-silent.test/animcjk.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let seedDownload = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            updatesSilentlyWhenInstalled: true
+        )
+        let seedSession = URLSession(configuration: .ephemeral)
+        defer { seedSession.invalidateAndCancel() }
+        let seedController = DownloadController(session: seedSession)
+        await seedController.finishDownload(
+            seedDownload,
+            etag: "\"v1-etag\"",
+            updatesRemoteModifiedAt: false
+        )
+        await MainActor.run {
+            seedDownload.lastCheckedETagAt = Date.distantPast
+        }
+        try await seedDownload.waitForDownloadMetadataPersistence()
+
+        let headStarted = XCTestExpectation(description: "Deferred HEAD started")
+        let headRelease = DispatchSemaphore(value: 0)
+        let getCounter = HEADRequestCounter()
+        GatedDeferredHEADAndGETURLProtocol.configure(
+            payload: Data("v2-should-never-download".utf8),
+            etag: "\"v2-etag\"",
+            lastModifiedHeader: "Wed, 01 Jan 2031 00:00:00 GMT",
+            onHEADStarted: { headStarted.fulfill() },
+            headReleaseSemaphore: headRelease,
+            onGETStarted: { getCounter.recordRequest() },
+            getReleaseSemaphore: nil
+        )
+        defer {
+            headRelease.signal()
+            GatedDeferredHEADAndGETURLProtocol.reset()
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatedDeferredHEADAndGETURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let download = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            updatesSilentlyWhenInstalled: true
+        )
+        let controller = DownloadController(session: session)
+
+        await controller.ensureDownloaded(
+            download: download,
+            deferringSilentUpdateChecks: true
+        )
+        await fulfillment(of: [headStarted], timeout: 5.0)
+
+        await controller.cancelInProgressDownload(download)
+        headRelease.signal()
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertEqual(
+            getCounter.requestCount,
+            0,
+            "Cancelling a download must cancel its pending deferred silent update task before starting a GET"
+        )
+        XCTAssertEqual(try Data(contentsOf: destination), originalPayload)
+        let state = await MainActor.run {
+            (
+                etag: download.lastDownloadedETag,
+                isFinishedProcessing: download.isFinishedProcessing,
+                isFailed: download.isFailed,
+                isUpdating: download.isUpdatingInstalledArtifact
+            )
+        }
+        XCTAssertEqual(state.etag, "\"v1-etag\"")
+        XCTAssertTrue(state.isFinishedProcessing)
+        XCTAssertFalse(state.isFailed)
+        XCTAssertFalse(state.isUpdating)
+    }
+
+    func testEnsureDownloadedDeferringSilentUpdateChecksReturnsImmediatelyWhileSilentUpdateInFlight() async throws {
+        let directoryName = "swiftui-downloads-defer-inflight-\(UUID().uuidString)"
+        let directory = DownloadDirectory.documents(
+            parentDirectoryName: directoryName,
+            groupIdentifier: nil
+        )
+        let root = directory.directoryURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "defer-inflight-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let originalPayload = Data("v1-installed-ready-payload".utf8)
+        let updatedPayload = Data("v2-inflight-silent-update-payload".utf8)
+        let destination = root.appendingPathComponent("animcjk.tar")
+        try originalPayload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://defer-inflight-silent.test/animcjk.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let seedDownload = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            updatesSilentlyWhenInstalled: true
+        )
+        let seedSession = URLSession(configuration: .ephemeral)
+        defer { seedSession.invalidateAndCancel() }
+        let seedController = DownloadController(session: seedSession)
+        await seedController.finishDownload(
+            seedDownload,
+            etag: "\"v1-etag\"",
+            updatesRemoteModifiedAt: false
+        )
+        await MainActor.run {
+            seedDownload.lastCheckedETagAt = Date.distantPast
+        }
+        try await seedDownload.waitForDownloadMetadataPersistence()
+
+        let getStarted = XCTestExpectation(description: "Silent update GET started")
+        let getRelease = DispatchSemaphore(value: 0)
+        GatedDeferredHEADAndGETURLProtocol.configure(
+            payload: updatedPayload,
+            etag: "\"v2-etag\"",
+            lastModifiedHeader: "Wed, 01 Jan 2031 00:00:00 GMT",
+            onHEADStarted: nil,
+            headReleaseSemaphore: nil,
+            onGETStarted: { getStarted.fulfill() },
+            getReleaseSemaphore: getRelease
+        )
+        defer {
+            getRelease.signal()
+            GatedDeferredHEADAndGETURLProtocol.reset()
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatedDeferredHEADAndGETURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let download = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            updatesSilentlyWhenInstalled: true
+        )
+        let controller = DownloadController(session: session)
+
+        await controller.ensureDownloaded(
+            download: download,
+            deferringSilentUpdateChecks: true
+        )
+        await fulfillment(of: [getStarted], timeout: 5.0)
+
+        let waitUpdatingDeadline = Date().addingTimeInterval(5.0)
+        while Date() < waitUpdatingDeadline {
+            let readyAndUpdating = await MainActor.run {
+                download.isUpdatingInstalledArtifact && download.isFinishedProcessing && !download.isFailed
+            }
+            if readyAndUpdating { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let inFlightState = await MainActor.run {
+            (download.isUpdatingInstalledArtifact, download.isFinishedProcessing, download.isFailed)
+        }
+        XCTAssertTrue(inFlightState.0)
+        XCTAssertTrue(inFlightState.1)
+        XCTAssertFalse(inFlightState.2)
+
+        // While the silent update GET is still blocked, ensureDownloaded(..., deferringSilentUpdateChecks: true)
+        // must return immediately for both the owner descriptor and a compatible replay descriptor.
+        let ownerReturned = XCTestExpectation(description: "Owner ensureDownloaded returned while silent update in flight")
+        let ownerTask = Task {
+            await controller.ensureDownloaded(
+                download: download,
+                deferringSilentUpdateChecks: true
+            )
+            ownerReturned.fulfill()
+        }
+        await fulfillment(of: [ownerReturned], timeout: 2.0)
+        await ownerTask.value
+
+        let replayDownload = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            updatesSilentlyWhenInstalled: true
+        )
+        let replayReturned = XCTestExpectation(description: "Replay ensureDownloaded returned while silent update in flight")
+        let replayTask = Task {
+            await controller.ensureDownloaded(
+                download: replayDownload,
+                deferringSilentUpdateChecks: true
+            )
+            replayReturned.fulfill()
+        }
+        await fulfillment(of: [replayReturned], timeout: 2.0)
+        await replayTask.value
+
+        let replayReady = await MainActor.run {
+            (replayDownload.isFinishedProcessing, replayDownload.isUpdatingInstalledArtifact, replayDownload.isFailed)
+        }
+        XCTAssertTrue(replayReady.0)
+        XCTAssertTrue(replayReady.1)
+        XCTAssertFalse(replayReady.2)
+        XCTAssertEqual(try Data(contentsOf: destination), originalPayload)
+
+        getRelease.signal()
+        let finishDeadline = Date().addingTimeInterval(5.0)
+        while Date() < finishDeadline {
+            let finished = await MainActor.run {
+                download.lastDownloadedETag == "\"v2-etag\"" && !download.isUpdatingInstalledArtifact
+            }
+            if finished { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), updatedPayload)
+    }
+
 }
 
 private final class SilentUpdateEmissionRecorder: @unchecked Sendable {

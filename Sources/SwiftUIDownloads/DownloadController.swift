@@ -3050,6 +3050,13 @@ extension DownloadController {
         case .owner:
             break
         case .compatibleReplay(let owner):
+            if deferringSilentUpdateChecks,
+               owner.isUpdatingInstalledArtifact,
+               owner.isFinishedProcessing,
+               !owner.isFailed {
+                DownloadReplayObservation.copyState(from: owner, to: download)
+                return true
+            }
             await performCompatibleReplay(download, owner: owner) {
                 _ = await self.ensureDownloaded(
                     download: owner,
@@ -3065,6 +3072,12 @@ extension DownloadController {
                 || download.isFailed
         case .rejected:
             return false
+        }
+        if deferringSilentUpdateChecks,
+           download.isUpdatingInstalledArtifact,
+           download.isFinishedProcessing,
+           !download.isFailed {
+            return true
         }
         if await joinCurrentWorkIfNeeded(for: download.id) { return true }
         guard !Task.isCancelled else { return false }
@@ -3633,6 +3646,7 @@ extension DownloadController {
             .map(\.value)
             + processingTasks.filter { matches($0.key) }.map(\.value)
             + checksumRecoveryTasks.filter { matches($0.key) }.map(\.value)
+            + deferredSilentUpdateTasks.filter { matches($0.key) }.map(\.value)
         records.forEach { $0.task.cancel() }
         remoteModificationTasks.values.filter { matches($0.key) }
             .forEach { $0.task.cancel() }
