@@ -542,6 +542,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         get { shouldCheckForUpdatesLock.withLock { _shouldCheckForUpdates } }
         set { shouldCheckForUpdatesLock.withLock { _shouldCheckForUpdates = newValue } }
     }
+    public let updatesSilentlyWhenInstalled: Bool
     
     @MainActor
     @Published internal var downloadProgress: URLResourceDownloadTaskProgress = .uninitiated
@@ -553,6 +554,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     @Published public var isFinishedDownloading = false
     @MainActor
     @Published public var isFinishedProcessing = false
+    @MainActor
+    @Published public internal(set) var isUpdatingInstalledArtifact = false
     @MainActor
     @Published public var fileSize: UInt64? = nil
     
@@ -686,7 +689,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         preservedLocalArtifactDirectories: Set<URL> = [],
         isFromBackgroundAssetsDownloader: Bool? = nil,
         metadataStore: (any DownloadableMetadataStore)? = nil,
-        shouldCheckForUpdates: Bool = true
+        shouldCheckForUpdates: Bool = true,
+        updatesSilentlyWhenInstalled: Bool = false
     ) {
         self.url = url
         self.mirrorURL = mirrorURL
@@ -698,6 +702,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         )
         self.isFromBackgroundAssetsDownloader = isFromBackgroundAssetsDownloader
         self._shouldCheckForUpdates = shouldCheckForUpdates
+        self.updatesSilentlyWhenInstalled = updatesSilentlyWhenInstalled
         let resolvedMetadataStore = metadataStore ?? UserDefaultsDownloadableMetadataStore()
         self.metadataStore = resolvedMetadataStore
         self.downloadMetadataCache = DownloadMetadataCache.shared(
@@ -1306,7 +1311,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     @DownloadActor
     func download(
         session: URLSession,
-        destination: URL
+        destination: URL,
+        isSilentUpdate: Bool = false
     ) async -> URLResourceDownloadTask {
         let observationGeneration = beginDownloadObservation()
         let task = URLResourceDownloadTask(
@@ -1330,33 +1336,52 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
                           self.downloadObservationIsCurrent(
                             observationGeneration
                           ) else { return }
+                    if isSilentUpdate,
+                       case .completed(_, _, let error) = progress,
+                       error != nil {
+                        return
+                    }
                     downloadProgress = progress
                     switch progress {
                     case .downloading(let progress):
-                        fileSize = DownloadProgressMetrics.knownByteCount(
-                            totalUnitCount: progress.totalUnitCount,
-                            completedUnitCount: progress.completedUnitCount
-                        )
+                        if !isSilentUpdate {
+                            fileSize = DownloadProgressMetrics.knownByteCount(
+                                totalUnitCount: progress.totalUnitCount,
+                                completedUnitCount: progress.completedUnitCount
+                            )
+                        }
                         if !progress.isFinished, !progress.isCancelled {
-                            isFailed = false
-                            isActive = true
-                            isFinishedDownloading = false
+                            if isFailed { isFailed = false }
+                            if !isActive { isActive = true }
+                            if !isSilentUpdate, isFinishedDownloading {
+                                isFinishedDownloading = false
+                            }
                         }
                     case .uninitiated:
-                        isActive = true
+                        if !isActive { isActive = true }
                     case .completed:
                         // Terminal state is generation-fenced by DownloadController.
                         break
                     case .waitingForResponse:
-                        isActive = true
+                        if !isActive { isActive = true }
                     }
                 }
             }).store(in: &cancellables)
         
         await { @MainActor in
-            isFinishedDownloading = false
-            isActive = true
-            isFailed = false
+            if isSilentUpdate {
+                if !isUpdatingInstalledArtifact { isUpdatingInstalledArtifact = true }
+                if !isFinishedDownloading { isFinishedDownloading = true }
+                if !isFinishedProcessing { isFinishedProcessing = true }
+                if !isActive { isActive = true }
+                if isFailed { isFailed = false }
+                downloadProgress = .waitingForResponse
+            } else {
+                if isUpdatingInstalledArtifact { isUpdatingInstalledArtifact = false }
+                if isFinishedDownloading { isFinishedDownloading = false }
+                if !isActive { isActive = true }
+                if isFailed { isFailed = false }
+            }
         }()
         
         // The controller installs its terminal waiter before resuming this
@@ -1746,7 +1771,8 @@ public extension Downloadable {
         localDestinationChecksum: String? = nil,
         preservedLocalArtifactDirectories: Set<URL> = [],
         metadataStore: (any DownloadableMetadataStore)? = nil,
-        shouldCheckForUpdates: Bool = true
+        shouldCheckForUpdates: Bool = true,
+        updatesSilentlyWhenInstalled: Bool = false
     ) {
 //        let filename = filename ?? url.lastPathComponent.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? url.lastPathComponent
         let filename = filename ?? url.lastPathComponent
@@ -1759,7 +1785,8 @@ public extension Downloadable {
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
             metadataStore: metadataStore,
-            shouldCheckForUpdates: shouldCheckForUpdates
+            shouldCheckForUpdates: shouldCheckForUpdates,
+            updatesSilentlyWhenInstalled: updatesSilentlyWhenInstalled
         )
     }
     
@@ -1964,6 +1991,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
                 && !$0.isFailed
                 && !$0.isFinishedDownloading
                 && !$0.isFinishedProcessing
+                && !$0.isUpdatingInstalledArtifact
         }
         let failed = failedDownloads.filter(\.isFailed)
         let downloads: [Downloadable] = Array(Set(active).union(Set(failed)))
@@ -1972,12 +2000,15 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
 
     @MainActor
     public var unfinishedDownloadsIncludingImports: [Downloadable] {
-        let importing = finishedDownloads.filter { !$0.isFinishedProcessing }
+        let importing = finishedDownloads.filter {
+            !$0.isFinishedProcessing && !$0.isUpdatingInstalledArtifact
+        }
         let active = activeDownloads.filter {
             $0.isActive
                 && !$0.isFailed
                 && !$0.isFinishedDownloading
                 && !$0.isFinishedProcessing
+                && !$0.isUpdatingInstalledArtifact
         }
         let failed = failedDownloads.filter(\.isFailed)
         let downloads = Set(active)
@@ -1992,6 +2023,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     private var processingTasks = [DownloadOperationKey: ProcessingTaskRecord]()
     private var checksumRecoveryTasks = [DownloadOperationKey: ProcessingTaskRecord]()
     private var downloadTasks = [DownloadOperationKey: ProcessingTaskRecord]()
+    private var deferredSilentUpdateTasks = [DownloadOperationKey: ProcessingTaskRecord]()
     private var remoteModificationTasks = [UUID: (
         key: DownloadOperationKey, task: Task<RemoteModificationCheckResult, Never>
     )]()
@@ -2125,6 +2157,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
                 && !$0.isFailed
                 && !$0.isFinishedDownloading
                 && !$0.isFinishedProcessing
+                && !$0.isUpdatingInstalledArtifact
 
         })
         let currentFailedDownloads = Set(failedDownloads.filter(\.isFailed))
@@ -2314,7 +2347,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         remoteModificationChecksPaused = true
         remoteModificationGeneration &+= 1
         let work = Array(downloadTasks.values) + Array(processingTasks.values)
-            + Array(checksumRecoveryTasks.values)
+            + Array(checksumRecoveryTasks.values) + Array(deferredSilentUpdateTasks.values)
         let remoteChecks = remoteModificationTasks.values.map(\.task)
         work.forEach { $0.task.cancel() }
         remoteChecks.forEach { $0.cancel() }
@@ -2470,26 +2503,40 @@ public extension DownloadController {
     }
     
     @DownloadActor
-    func ensureDownloaded(_ downloads: Set<Downloadable>, deletingOrphansIn: [DownloadDirectory] = []) async {
+    func ensureDownloaded(
+        _ downloads: Set<Downloadable>,
+        deletingOrphansIn: [DownloadDirectory] = [],
+        excludingFromDeletion: Set<Downloadable>? = nil,
+        deferringSilentUpdateChecks: Bool = false
+    ) async {
+        let excluded = excludingFromDeletion ?? downloads
         for download in downloads {
             guard !Task.isCancelled, !isPausedForBackgrounding else { break }
-            await ensureDownloaded(download: download, deletingOrphansIn: deletingOrphansIn, excludingFromDeletion: downloads)
+            await ensureDownloaded(
+                download: download,
+                deletingOrphansIn: deletingOrphansIn,
+                excludingFromDeletion: excluded,
+                deferringSilentUpdateChecks: deferringSilentUpdateChecks
+            )
         }
     }
 
     @DownloadActor
     func ensureDownloaded(
         _ downloads: [Downloadable],
-        deletingOrphansIn: [DownloadDirectory] = []
+        deletingOrphansIn: [DownloadDirectory] = [],
+        excludingFromDeletion: Set<Downloadable>? = nil,
+        deferringSilentUpdateChecks: Bool = false
     ) async {
-        let downloadSet = Set(downloads)
+        let excluded = excludingFromDeletion ?? Set(downloads)
         for download in downloads {
             guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             let initiatedOrCompleted = await ensureDownloaded(
                 download: download,
                 deletingOrphansIn: deletingOrphansIn,
-                excludingFromDeletion: downloadSet,
-                shouldCheckForUpdates: download.shouldCheckForUpdates
+                excludingFromDeletion: excluded,
+                shouldCheckForUpdates: download.shouldCheckForUpdates,
+                deferringSilentUpdateChecks: deferringSilentUpdateChecks
             )
             guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             if initiatedOrCompleted, download is ImportableDownloadable {
@@ -2562,11 +2609,14 @@ public extension DownloadController {
         let downloadRecord = downloadTasks[download.id]
         let processingRecord = processingTasks[download.id]
         let recoveryRecord = checksumRecoveryTasks[download.id]
+        let deferredRecord = deferredSilentUpdateTasks[download.id]
         let remoteChecks = remoteModificationTasks.values
             .filter { $0.key == download.id }.map(\.task)
+        deferredRecord?.task.cancel()
         processingRecord?.task.cancel()
         recoveryRecord?.task.cancel()
         await cancelInProgressDownload(download)
+        await deferredRecord?.task.value
         await downloadRecord?.task.value
         await processingRecord?.task.value
         await recoveryRecord?.task.value
@@ -2583,7 +2633,10 @@ public extension DownloadController {
         let hasNewerRecoveryTask = checksumRecoveryTasks[download.id].map {
             $0.id != recoveryRecord?.id
         } ?? false
-        if hasNewerDownloadTask || hasNewerProcessingTask || hasNewerRecoveryTask {
+        let hasNewerDeferredTask = deferredSilentUpdateTasks[download.id].map {
+            $0.id != deferredRecord?.id
+        } ?? false
+        if hasNewerDownloadTask || hasNewerProcessingTask || hasNewerRecoveryTask || hasNewerDeferredTask {
             return try await delete(download: download)
         }
 
@@ -2602,6 +2655,7 @@ public extension DownloadController {
             download.isActive = false
             download.isFinishedProcessing = false
             download.isFinishedDownloading = false
+            download.isUpdatingInstalledArtifact = false
             download.isFailed = false
             download.downloadProgress = .uninitiated
         }
@@ -2710,6 +2764,7 @@ extension DownloadController {
             download.isActive = false
             download.isFinishedDownloading = false
             download.isFinishedProcessing = false
+            download.isUpdatingInstalledArtifact = false
             download.downloadProgress = .completed(
                 destinationLocation: nil,
                 etag: nil,
@@ -2841,41 +2896,60 @@ extension DownloadController {
         var perDownloadCancellables = Set<AnyCancellable>()
         download.$isActive.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             Task { @MainActor [weak self] in
+                guard let self else { return }
                 if download.isActive
                     && !download.isFailed
                     && !download.isFinishedDownloading
-                    && !download.isFinishedProcessing {
-                    self?.activeDownloads.insert(download)
-                } else {
-                    self?.activeDownloads.remove(download)
+                    && !download.isFinishedProcessing
+                    && !download.isUpdatingInstalledArtifact {
+                    if !self.activeDownloads.contains(download) {
+                        self.activeDownloads.insert(download)
+                    }
+                } else if self.activeDownloads.contains(download) {
+                    self.activeDownloads.remove(download)
                 }
             }
         }.store(in: &perDownloadCancellables)
         download.$isFailed.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             Task { @MainActor [weak self] in
+                guard let self else { return }
                 if download.isFailed {
-                    self?.finishedDownloads.remove(download)
-                    self?.failedDownloads.insert(download)
-                    self?.activeDownloads.remove(download)
-                } else {
-                    self?.failedDownloads.remove(download)
+                    if self.finishedDownloads.contains(download) {
+                        self.finishedDownloads.remove(download)
+                    }
+                    if !self.failedDownloads.contains(download) {
+                        self.failedDownloads.insert(download)
+                    }
+                    if self.activeDownloads.contains(download) {
+                        self.activeDownloads.remove(download)
+                    }
+                } else if self.failedDownloads.contains(download) {
+                    self.failedDownloads.remove(download)
                 }
             }
         }.store(in: &perDownloadCancellables)
         download.$isFinishedDownloading.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self, weak download] _ in
             Task { @MainActor [weak self, weak download] in
-                guard let download else { return }
+                guard let self, let download else { return }
 
-                if download.isFinishedDownloading && !download.isFailed {                    self?.failedDownloads.remove(download)
-                    self?.finishedDownloads.insert(download)
-                    self?.activeDownloads.remove(download)
+                if download.isFinishedDownloading && !download.isFailed {
+                    if self.failedDownloads.contains(download) {
+                        self.failedDownloads.remove(download)
+                    }
+                    if !self.finishedDownloads.contains(download) {
+                        self.finishedDownloads.insert(download)
+                    }
+                    if self.activeDownloads.contains(download) {
+                        self.activeDownloads.remove(download)
+                    }
                     if !(download.isFromBackgroundAssetsDownloader ?? true) {
-                        try? await self?.cancelInProgressDownloads(
+                        try? await self.cancelInProgressDownloads(
                             inDownloadExtension: true
                         )
                     }
-                } else {
-                    self?.finishedDownloads.remove(download)
+                } else if !download.isUpdatingInstalledArtifact,
+                          self.finishedDownloads.contains(download) {
+                    self.finishedDownloads.remove(download)
                 }
             }
         }.store(in: &perDownloadCancellables)
@@ -2884,13 +2958,22 @@ extension DownloadController {
                 self?.refreshPublishedDownloadState()
             }
         }.store(in: &perDownloadCancellables)
+        download.$isUpdatingInstalledArtifact.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.activeDownloads.contains(download) {
+                    self.refreshPublishedDownloadState()
+                }
+            }
+        }.store(in: &perDownloadCancellables)
 
         downloadStatusCancellables[download.id] = perDownloadCancellables
     }
 
     @DownloadActor
     private func runSingleDownloadAttempt(
-        _ download: Downloadable
+        _ download: Downloadable,
+        isSilentUpdate: Bool = false
     ) async throws -> DownloadTransferResult {
         if let attemptExecutor {
             return try await attemptExecutor(download, session)
@@ -2905,7 +2988,8 @@ extension DownloadController {
         try? FileManager.default.removeItemIfPresent(at: transferDestination)
         let task = await download.download(
             session: session,
-            destination: transferDestination
+            destination: transferDestination,
+            isSilentUpdate: isSilentUpdate
         )
         do {
             return try await withTaskCancellationHandler(operation: {
@@ -2933,12 +3017,18 @@ extension DownloadController {
     }
 
     @MainActor
-    public func ensureDownloaded(download: Downloadable, deletingOrphansIn: [DownloadDirectory] = [], excludingFromDeletion: Set<Downloadable> = Set()) async {
+    public func ensureDownloaded(
+        download: Downloadable,
+        deletingOrphansIn: [DownloadDirectory] = [],
+        excludingFromDeletion: Set<Downloadable> = Set(),
+        deferringSilentUpdateChecks: Bool = false
+    ) async {
         _ = await ensureDownloaded(
             download: download,
             deletingOrphansIn: deletingOrphansIn,
             excludingFromDeletion: excludingFromDeletion,
-            shouldCheckForUpdates: download.shouldCheckForUpdates
+            shouldCheckForUpdates: download.shouldCheckForUpdates,
+            deferringSilentUpdateChecks: deferringSilentUpdateChecks
         )
     }
 
@@ -2948,7 +3038,8 @@ extension DownloadController {
         download: Downloadable,
         deletingOrphansIn: [DownloadDirectory],
         excludingFromDeletion: Set<Downloadable>,
-        shouldCheckForUpdates: Bool
+        shouldCheckForUpdates: Bool,
+        deferringSilentUpdateChecks: Bool = false
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
         if await isPausedForBackgrounding { return false }
@@ -2964,7 +3055,8 @@ extension DownloadController {
                     download: owner,
                     deletingOrphansIn: deletingOrphansIn,
                     excludingFromDeletion: excludingFromDeletion,
-                    shouldCheckForUpdates: shouldCheckForUpdates
+                    shouldCheckForUpdates: shouldCheckForUpdates,
+                    deferringSilentUpdateChecks: deferringSilentUpdateChecks
                 )
             }
             return download.isActive
@@ -3050,33 +3142,18 @@ extension DownloadController {
                !isPinnedAndVerified,
                download.lastCheckedETagAt == nil
                 || (download.lastCheckedETagAt ?? Date()).distance(to: Date()) > updateCheckInterval {
-                switch await checkRemoteModification(for: download) {
-                case let .available(modified, modifiedAt, etag):
-                    if !modified {
-                        download.lastCheckedETagAt = Date()
-                        // These values describe the installed artifact only
-                        // when the server says that artifact is still current.
-                        // For an update, finishDownloadBody records success;
-                        // persisting the remote validators before replacement
-                        // succeeds would suppress retry after a failed update.
-                        if let modifiedAt {
-                            download.lastModifiedAt = modifiedAt
-                        }
-                        if let etag {
-                            download.lastDownloadedETag = etag
-                        }
-                    }
-                    if modified {
-                        guard !Task.isCancelled else { return false }
-                        if await isPausedForBackgrounding { return false }
-                        await self.download(
-                            download,
-                            updatesRemoteModifiedAt: true
-                        )
-                    }
-                case .unavailable:
-                    break
+                let runSilently = download.updatesSilentlyWhenInstalled
+                    && hasProcessableLocalArtifact
+                    && !importedWithoutRetainedSource
+                    && download.isFinishedProcessing
+                if deferringSilentUpdateChecks && runSilently {
+                    await scheduleDeferredSilentUpdateCheck(for: download)
+                    return true
                 }
+                await performRemoteUpdateCheckAndUpdate(
+                    for: download,
+                    runSilently: runSilently
+                )
             }
             return true
         } else if artifactSnapshot?.hasTransientReceiptError == true {
@@ -3100,17 +3177,35 @@ extension DownloadController {
         remoteModifiedAt: Date? = nil,
         updatesRemoteModifiedAt: Bool = false
     ) async {
+        await performManagedDownload(
+            download,
+            etag: etag,
+            remoteModifiedAt: remoteModifiedAt,
+            updatesRemoteModifiedAt: updatesRemoteModifiedAt,
+            isSilentUpdate: false
+        )
+    }
+
+    @DownloadActor
+    private func performManagedDownload(
+        _ download: Downloadable,
+        etag: String? = nil,
+        remoteModifiedAt: Date? = nil,
+        updatesRemoteModifiedAt: Bool = false,
+        isSilentUpdate: Bool
+    ) async {
         guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         switch await admit(download) {
         case .owner:
             break
         case .compatibleReplay(let owner):
             await performCompatibleReplay(download, owner: owner) {
-                await self.download(
+                await self.performManagedDownload(
                     owner,
                     etag: etag,
                     remoteModifiedAt: remoteModifiedAt,
-                    updatesRemoteModifiedAt: updatesRemoteModifiedAt
+                    updatesRemoteModifiedAt: updatesRemoteModifiedAt,
+                    isSilentUpdate: isSilentUpdate
                 )
             }
             return
@@ -3120,6 +3215,10 @@ extension DownloadController {
         if let existing = downloadTasks[download.id] {
             _ = await existing.completion.wait()
             return
+        }
+        if !isSilentUpdate,
+           let deferredRecord = deferredSilentUpdateTasks.removeValue(forKey: download.id) {
+            deferredRecord.task.cancel()
         }
         guard !Task.isCancelled,
               !isPausedForBackgrounding,
@@ -3152,8 +3251,22 @@ extension DownloadController {
                 download,
                 etag: etag,
                 remoteModifiedAt: remoteModifiedAt,
-                downloadAttemptID: downloadAttemptID
+                downloadAttemptID: downloadAttemptID,
+                isSilentUpdate: isSilentUpdate
             ) {
+                if Task.isCancelled
+                    || isPausedForBackgrounding
+                    || downloadAttemptIDs[download.id] != downloadAttemptID {
+                    discardTransferredCandidate(transferResult, for: download)
+                    if downloadAttemptIDs[download.id] == downloadAttemptID {
+                        if isSilentUpdate {
+                            await restoreInstalledStateAfterSilentUpdateFailure(download)
+                        } else {
+                            await markDownloadCancelled(download)
+                        }
+                    }
+                    return
+                }
                 await finishDownloadedFile(
                     download,
                     etag: transferResult.etag,
@@ -3161,7 +3274,8 @@ extension DownloadController {
                     finalResponseURL: transferResult.finalResponseURL,
                     updatesRemoteModifiedAt: updatesRemoteModifiedAt,
                     transferredFileURL: transferResult.destinationLocation,
-                    expectedDownloadAttemptID: downloadAttemptID
+                    expectedDownloadAttemptID: downloadAttemptID,
+                    isSilentUpdate: isSilentUpdate
                 )
             }
         }
@@ -3180,14 +3294,43 @@ extension DownloadController {
         _ download: Downloadable,
         etag: String?,
         remoteModifiedAt: Date?,
-        downloadAttemptID: UUID
+        downloadAttemptID: UUID,
+        isSilentUpdate: Bool = false
     ) async -> DownloadTransferResult? {
-        await { @MainActor in
-            // Allow a fresh import attempt after a previous failure.
-            download.isFinishedProcessing = false
-            download.isFinishedDownloading = false
-            download.isFailed = false
-        }()
+        await MainActor.run { [weak self] in
+            if isSilentUpdate {
+                var setsChanged = false
+                if let self {
+                    if self.failedDownloads.contains(download) {
+                        self.failedDownloads.remove(download)
+                        setsChanged = true
+                    }
+                    if self.activeDownloads.contains(download) {
+                        self.activeDownloads.remove(download)
+                        setsChanged = true
+                    }
+                    if !self.finishedDownloads.contains(download) {
+                        self.finishedDownloads.insert(download)
+                        setsChanged = true
+                    }
+                }
+                if !download.isUpdatingInstalledArtifact { download.isUpdatingInstalledArtifact = true }
+                if !download.isFinishedProcessing { download.isFinishedProcessing = true }
+                if !download.isFinishedDownloading { download.isFinishedDownloading = true }
+                if download.isFailed { download.isFailed = false }
+                if !download.isActive { download.isActive = true }
+                download.downloadProgress = .waitingForResponse
+                if setsChanged {
+                    self?.refreshPublishedDownloadState()
+                }
+            } else {
+                // Allow a fresh import attempt after a previous failure.
+                if download.isUpdatingInstalledArtifact { download.isUpdatingInstalledArtifact = false }
+                download.isFinishedProcessing = false
+                download.isFinishedDownloading = false
+                download.isFailed = false
+            }
+        }
         if let importable = download as? ImportableDownloadable {
             await { @MainActor in
                 importable.lastImportError = nil
@@ -3198,8 +3341,8 @@ extension DownloadController {
         
         if download.url.isFileURL {
             await { @MainActor in
-                download.isActive = true
-                download.isFailed = false
+                if !download.isActive { download.isActive = true }
+                if download.isFailed { download.isFailed = false }
             }()
             do {
                 try Task.checkCancellation()
@@ -3247,21 +3390,26 @@ extension DownloadController {
                     finalResponseURL: download.url
                 )
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.finishedDownloads.remove(download)
-                    self?.failedDownloads.insert(download)
-                    self?.activeDownloads.remove(download)
-                    download.isFailed = true
-                    download.isActive = false
-                    download.isFinishedDownloading = false
-                    download.isFinishedProcessing = false
-                    download.downloadProgress = .completed(
-                        destinationLocation: nil,
-                        etag: nil,
-                        error: error
-                    )
+                if isSilentUpdate {
+                    await restoreInstalledStateAfterSilentUpdateFailure(download)
+                } else {
+                    await MainActor.run { [weak self] in
+                        self?.finishedDownloads.remove(download)
+                        self?.failedDownloads.insert(download)
+                        self?.activeDownloads.remove(download)
+                        download.isFailed = true
+                        download.isActive = false
+                        download.isFinishedDownloading = false
+                        download.isFinishedProcessing = false
+                        download.isUpdatingInstalledArtifact = false
+                        download.downloadProgress = .completed(
+                            destinationLocation: nil,
+                            etag: nil,
+                            error: error
+                        )
+                    }
+                    clearDownloadStatusObservers(forDownloadID: download.id)
                 }
-                clearDownloadStatusObservers(forDownloadID: download.id)
                 return nil
             }
         }
@@ -3272,6 +3420,9 @@ extension DownloadController {
                 && ($0.state == .running || $0.state == .suspended)
         }) != nil {
             // Active task exists.
+            if isSilentUpdate {
+                await restoreInstalledStateAfterSilentUpdateFailure(download)
+            }
             return nil
         }
 
@@ -3287,7 +3438,10 @@ extension DownloadController {
             }
 
             do {
-                transferResult = try await runSingleDownloadAttempt(download)
+                transferResult = try await runSingleDownloadAttempt(
+                    download,
+                    isSilentUpdate: isSilentUpdate
+                )
                 break
             } catch {
                 let shouldRetry = !Task.isCancelled
@@ -3319,10 +3473,19 @@ extension DownloadController {
                 }
 
                 await { @MainActor in
-                    download.isFailed = false
-                    download.isActive = false
-                    download.isFinishedDownloading = false
-                    download.downloadProgress = .uninitiated
+                    if isSilentUpdate {
+                        if download.isFailed { download.isFailed = false }
+                        if !download.isActive { download.isActive = true }
+                        if !download.isFinishedDownloading { download.isFinishedDownloading = true }
+                        if !download.isFinishedProcessing { download.isFinishedProcessing = true }
+                        if !download.isUpdatingInstalledArtifact { download.isUpdatingInstalledArtifact = true }
+                        download.downloadProgress = .waitingForResponse
+                    } else {
+                        download.isFailed = false
+                        download.isActive = false
+                        download.isFinishedDownloading = false
+                        download.downloadProgress = .uninitiated
+                    }
                 }()
                 attempt += 1
             }
@@ -3343,6 +3506,14 @@ extension DownloadController {
         download.invalidateDownloadObservation()
 
         if let terminalAttemptError {
+            if isSilentUpdate {
+                try? removeAllLocalArtifacts(
+                    for: download,
+                    includingDestination: false
+                )
+                await restoreInstalledStateAfterSilentUpdateFailure(download)
+                return nil
+            }
             if terminalAttemptError is CancellationError
                 || (terminalAttemptError as? URLError)?.code == .cancelled {
                 try? removeAllLocalArtifacts(
@@ -3358,6 +3529,7 @@ extension DownloadController {
                 download.isActive = false
                 download.isFinishedDownloading = false
                 download.isFinishedProcessing = false
+                download.isUpdatingInstalledArtifact = false
                 download.downloadProgress = .completed(
                     destinationLocation: nil,
                     etag: nil,
@@ -3517,7 +3689,7 @@ extension DownloadController {
         // Capture before the first actor hop: registry cleanup or foreground
         // replacement must not change which producers this drain joins.
         let work = Array(downloadTasks.values) + Array(processingTasks.values)
-            + Array(checksumRecoveryTasks.values)
+            + Array(checksumRecoveryTasks.values) + Array(deferredSilentUpdateTasks.values)
         let remoteChecks = remoteModificationTasks.values.map(\.task)
         work.forEach { $0.task.cancel() }
         remoteChecks.forEach { $0.cancel() }
@@ -3652,6 +3824,111 @@ extension DownloadController {
     }
 
     @DownloadActor
+    private func clearDeferredSilentUpdateTask(
+        forDownloadID downloadID: DownloadOperationKey,
+        taskID: UUID
+    ) {
+        guard deferredSilentUpdateTasks[downloadID]?.id == taskID else { return }
+        deferredSilentUpdateTasks[downloadID] = nil
+    }
+
+    @DownloadActor
+    private func scheduleDeferredSilentUpdateCheck(for download: Downloadable) {
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+        if deferredSilentUpdateTasks[download.id] != nil
+            || downloadTasks[download.id] != nil
+            || processingTasks[download.id] != nil
+            || checksumRecoveryTasks[download.id] != nil {
+            return
+        }
+        let taskID = UUID()
+        let completion = DownloadWorkCompletion()
+        let task = Task(priority: .utility) { @DownloadActor [weak self] in
+            defer {
+                self?.clearDeferredSilentUpdateTask(
+                    forDownloadID: download.id,
+                    taskID: taskID
+                )
+                completion.finish()
+            }
+            guard let self else { return }
+            guard !Task.isCancelled, !self.isPausedForBackgrounding else { return }
+            await self.performRemoteUpdateCheckAndUpdate(
+                for: download,
+                runSilently: true,
+                expectedDeferredTaskID: taskID
+            )
+        }
+        deferredSilentUpdateTasks[download.id] = ProcessingTaskRecord(
+            id: taskID,
+            task: task,
+            completion: completion
+        )
+    }
+
+    @DownloadActor
+    private func performRemoteUpdateCheckAndUpdate(
+        for download: Downloadable,
+        runSilently: Bool,
+        expectedDeferredTaskID: UUID? = nil
+    ) async {
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+        if let expectedDeferredTaskID,
+           deferredSilentUpdateTasks[download.id]?.id != expectedDeferredTaskID {
+            return
+        }
+        switch await checkRemoteModification(for: download) {
+        case let .available(modified, modifiedAt, etag):
+            guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+            if let expectedDeferredTaskID {
+                guard deferredSilentUpdateTasks[download.id]?.id == expectedDeferredTaskID,
+                      downloadTasks[download.id] == nil,
+                      processingTasks[download.id] == nil,
+                      checksumRecoveryTasks[download.id] == nil else {
+                    return
+                }
+            }
+            if !modified {
+                await MainActor.run {
+                    download.lastCheckedETagAt = Date()
+                    // These values describe the installed artifact only
+                    // when the server says that artifact is still current.
+                    // For an update, finishDownloadBody records success;
+                    // persisting the remote validators before replacement
+                    // succeeds would suppress retry after a failed update.
+                    if let modifiedAt {
+                        download.lastModifiedAt = modifiedAt
+                    }
+                    if let etag {
+                        download.lastDownloadedETag = etag
+                    }
+                }
+            }
+            if modified {
+                guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+                let canRunSilently: Bool
+                if runSilently {
+                    canRunSilently = await MainActor.run {
+                        download.isFinishedProcessing && !download.isFailed
+                    }
+                } else {
+                    canRunSilently = false
+                }
+                if expectedDeferredTaskID != nil, !canRunSilently {
+                    return
+                }
+                await self.performManagedDownload(
+                    download,
+                    updatesRemoteModifiedAt: true,
+                    isSilentUpdate: canRunSilently
+                )
+            }
+        case .unavailable:
+            break
+        }
+    }
+
+    @DownloadActor
     private func markDownloadCancelled(_ download: Downloadable, error: Error = CancellationError()) async {
         await MainActor.run { [weak self] in
             if let importable = download as? ImportableDownloadable {
@@ -3666,7 +3943,48 @@ extension DownloadController {
             download.isActive = false
             download.isFinishedDownloading = false
             download.isFinishedProcessing = false
+            download.isUpdatingInstalledArtifact = false
             download.downloadProgress = .completed(destinationLocation: nil, etag: nil, error: error)
+        }
+        clearDownloadStatusObservers(forDownloadID: download.id)
+    }
+
+    @DownloadActor
+    private func restoreInstalledStateAfterSilentUpdateFailure(_ download: Downloadable) async {
+        await MainActor.run { [weak self] in
+            if let importable = download as? ImportableDownloadable {
+                importable.lastImportError = nil
+                importable.importProgress = nil
+                importable.importStatusText = nil
+            }
+            var setsChanged = false
+            if let self {
+                if self.failedDownloads.contains(download) {
+                    self.failedDownloads.remove(download)
+                    setsChanged = true
+                }
+                if self.activeDownloads.contains(download) {
+                    self.activeDownloads.remove(download)
+                    setsChanged = true
+                }
+                if !self.finishedDownloads.contains(download) {
+                    self.finishedDownloads.insert(download)
+                    setsChanged = true
+                }
+            }
+            if download.isUpdatingInstalledArtifact { download.isUpdatingInstalledArtifact = false }
+            if download.isActive { download.isActive = false }
+            if download.isFailed { download.isFailed = false }
+            if !download.isFinishedDownloading { download.isFinishedDownloading = true }
+            if !download.isFinishedProcessing { download.isFinishedProcessing = true }
+            download.downloadProgress = .completed(
+                destinationLocation: download.localDestination,
+                etag: download.lastDownloadedETag,
+                error: nil
+            )
+            if setsChanged {
+                self?.refreshPublishedDownloadState()
+            }
         }
         clearDownloadStatusObservers(forDownloadID: download.id)
     }
@@ -3758,7 +4076,8 @@ extension DownloadController {
         updatesRemoteModifiedAt: Bool = false,
         recordSuccessfulDownload: Bool = true,
         transferredFileURL: URL?,
-        expectedDownloadAttemptID: UUID? = nil
+        expectedDownloadAttemptID: UUID? = nil,
+        isSilentUpdate: Bool = false
     ) async {
         if let expectedDownloadAttemptID,
            downloadAttemptIDs[download.id] != expectedDownloadAttemptID {
@@ -3780,6 +4099,9 @@ extension DownloadController {
                     at: transferredFileURL
                 )
             }
+            if isSilentUpdate {
+                await restoreInstalledStateAfterSilentUpdateFailure(download)
+            }
             return
         }
         if let existingTask = processingTasks[download.id]?.task {
@@ -3790,6 +4112,9 @@ extension DownloadController {
                 try? FileManager.default.removeItemIfPresent(
                     at: transferredFileURL
                 )
+            }
+            if isSilentUpdate {
+                await restoreInstalledStateAfterSilentUpdateFailure(download)
             }
             return
         }
@@ -3812,7 +4137,8 @@ extension DownloadController {
                 updatesRemoteModifiedAt: updatesRemoteModifiedAt,
                 recordSuccessfulDownload: recordSuccessfulDownload,
                 transferredFileURL: transferredFileURL,
-                processingTaskID: processingTaskID
+                processingTaskID: processingTaskID,
+                isSilentUpdate: isSilentUpdate
             )
         }
         processingTasks[download.id] = ProcessingTaskRecord(
@@ -3973,6 +4299,7 @@ extension DownloadController {
                 download.isActive = false
                 download.isFinishedDownloading = false
                 download.isFinishedProcessing = false
+                download.isUpdatingInstalledArtifact = false
             }
             guard !Task.isCancelled else { return nil }
             if let originalOwnership,
@@ -4036,7 +4363,8 @@ extension DownloadController {
         updatesRemoteModifiedAt: Bool = false,
         recordSuccessfulDownload: Bool,
         transferredFileURL: URL? = nil,
-        processingTaskID: UUID
+        processingTaskID: UUID,
+        isSilentUpdate: Bool = false
     ) async {
         await download.waitForDownloadMetadata()
         if transferredFileURL != nil {
@@ -4362,6 +4690,15 @@ extension DownloadController {
         var processingFileOwnership: (url: URL, identity: ChecksumVerificationFileIdentity)?
         do {
             try Task.checkCancellation()
+            if isSilentUpdate, transferredFileURL != nil {
+                await MainActor.run {
+                    download.downloadProgress = .completed(
+                        destinationLocation: download.localDestination,
+                        etag: etag,
+                        error: nil
+                    )
+                }
+            }
             let alreadyFinished = await MainActor.run {
                 download.isFinishedProcessing && !download.isFailed
             }
@@ -4714,6 +5051,24 @@ extension DownloadController {
             checksumRedownloadAttempted.remove(download.id)
             clearDownloadStatusObservers(forDownloadID: download.id)
         } catch {
+            if isSilentUpdate {
+                checksumRedownloadAttempted.remove(download.id)
+                if error is DownloadMetadataPersistenceError
+                    || (error is DownloadLocalFileInspectionError
+                        && pendingInstalledArtifactReceipts[download.id]?.successfulDownloadMetadata != nil) {
+                    completionMetadataRetryDownloadIDs.insert(download.id)
+                }
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    if processingTasks[download.id]?.id == processingTaskID {
+                        try? removeAllLocalArtifacts(
+                            for: download,
+                            includingDestination: false
+                        )
+                    }
+                }
+                await restoreInstalledStateAfterSilentUpdateFailure(download)
+                return
+            }
             if error is DownloadMetadataPersistenceError {
                 completionMetadataRetryDownloadIDs.insert(download.id)
                 if Task.isCancelled
@@ -4863,6 +5218,7 @@ extension DownloadController {
                 download.isActive = false
                 download.isFinishedDownloading = false
                 download.isFinishedProcessing = true
+                download.isUpdatingInstalledArtifact = false
             }
             clearDownloadStatusObservers(forDownloadID: download.id)
         }
@@ -4925,13 +5281,24 @@ extension DownloadController {
         }
         // A concurrent caller may cancel while the synchronous stat runs.
         try Task.checkCancellation()
-        failedDownloads.remove(download)
-        activeDownloads.remove(download)
-        finishedDownloads.insert(download)
-        download.isFailed = false
-        download.isActive = false
-        download.isFinishedDownloading = true
-        download.isFinishedProcessing = true
+        var setsChanged = false
+        if failedDownloads.contains(download) {
+            failedDownloads.remove(download)
+            setsChanged = true
+        }
+        if activeDownloads.contains(download) {
+            activeDownloads.remove(download)
+            setsChanged = true
+        }
+        if !finishedDownloads.contains(download) {
+            finishedDownloads.insert(download)
+            setsChanged = true
+        }
+        if download.isFailed { download.isFailed = false }
+        if download.isActive { download.isActive = false }
+        if !download.isFinishedDownloading { download.isFinishedDownloading = true }
+        if !download.isFinishedProcessing { download.isFinishedProcessing = true }
+        if download.isUpdatingInstalledArtifact { download.isUpdatingInstalledArtifact = false }
         // A successful retry supersedes every previous terminal error,
         // including local-copy and standalone-finish failures.
         download.downloadProgress = .completed(
@@ -4943,6 +5310,9 @@ extension DownloadController {
             importable.lastImportError = nil
             importable.importProgress = nil
             importable.importStatusText = nil
+        }
+        if setsChanged {
+            refreshPublishedDownloadState()
         }
     }
 
@@ -4965,6 +5335,7 @@ extension DownloadController {
             download.isActive = false
             download.isFinishedDownloading = false
             download.isFinishedProcessing = true
+            download.isUpdatingInstalledArtifact = false
             download.downloadProgress = .completed(
                 destinationLocation: download.localDestination,
                 etag: download.lastDownloadedETag,

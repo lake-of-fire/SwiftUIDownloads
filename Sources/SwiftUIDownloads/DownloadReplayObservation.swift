@@ -35,11 +35,24 @@ final class DownloadReplayObservation {
 
     static func copyState(from owner: Downloadable, to replay: Downloadable) {
         replay.downloadProgress = owner.downloadProgress
-        replay.isFailed = owner.isFailed
-        replay.isActive = owner.isActive
-        replay.isFinishedDownloading = owner.isFinishedDownloading
-        replay.isFinishedProcessing = owner.isFinishedProcessing
-        replay.fileSize = owner.fileSize
+        if replay.isFailed != owner.isFailed {
+            replay.isFailed = owner.isFailed
+        }
+        if replay.isActive != owner.isActive {
+            replay.isActive = owner.isActive
+        }
+        if replay.isFinishedDownloading != owner.isFinishedDownloading {
+            replay.isFinishedDownloading = owner.isFinishedDownloading
+        }
+        if replay.isFinishedProcessing != owner.isFinishedProcessing {
+            replay.isFinishedProcessing = owner.isFinishedProcessing
+        }
+        if replay.isUpdatingInstalledArtifact != owner.isUpdatingInstalledArtifact {
+            replay.isUpdatingInstalledArtifact = owner.isUpdatingInstalledArtifact
+        }
+        if replay.fileSize != owner.fileSize {
+            replay.fileSize = owner.fileSize
+        }
         if let replayImportable = replay as? ImportableDownloadable,
            let ownerImportable = owner as? ImportableDownloadable {
             replayImportable.lastImportError = ownerImportable.lastImportError

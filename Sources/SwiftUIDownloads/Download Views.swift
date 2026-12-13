@@ -17,7 +17,7 @@ public struct DownloadProgress: View {
             }
             return "Failed"
         }
-        if download.isFinishedProcessing {
+        if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
             return "Installed"
         }
         switch download.downloadProgress {
@@ -29,7 +29,7 @@ public struct DownloadProgress: View {
             if let error = error {
                 return "Error: \(error.localizedDescription)"
             } else if destinationLocation != nil {
-                if download.isFinishedProcessing {
+                if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
                     return "Installed"
                 } else {
                     if let importable = download as? ImportableDownloadable,
@@ -42,7 +42,7 @@ public struct DownloadProgress: View {
         default:
             break
         }
-        return ""
+        return download.isUpdatingInstalledArtifact ? "Updating…" : ""
     }
     
     private var isFailed: Bool {
@@ -67,7 +67,7 @@ public struct DownloadProgress: View {
     }
     
     private var progressStyle: ProgressStyle {
-        if download.isFinishedProcessing {
+        if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
             return .none
         }
         switch download.downloadProgress {
@@ -89,14 +89,14 @@ public struct DownloadProgress: View {
     }
     
     private var shouldShowProgress: Bool {
-        if download.isFinishedProcessing {
+        if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
             return false
         }
         return !isFailed
     }
     
     private var fractionCompleted: Double {
-        if download.isFinishedProcessing {
+        if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
             return 1.0
         }
         switch download.downloadProgress {
@@ -122,7 +122,7 @@ public struct DownloadProgress: View {
                 Image(systemName: "exclamationmark.circle")
                     .foregroundColor(.red)
                     .font(.title)
-            } else if download.isFinishedProcessing {
+            } else if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact {
                 Image(systemName: "checkmark.circle")
                     .foregroundColor(.green)
                     .font(.title)
@@ -158,7 +158,7 @@ public struct DownloadProgress: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-            if download.isFinishedProcessing && !isFailed {
+            if download.isFinishedProcessing && !download.isUpdatingInstalledArtifact && !isFailed {
                 Menu {
                     Button {
                         Task { @MainActor in

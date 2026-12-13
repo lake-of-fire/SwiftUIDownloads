@@ -30,6 +30,7 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
         importOperationIdentifier: String? = nil,
         metadataStore: (any DownloadableMetadataStore)? = nil,
         shouldCheckForUpdates: Bool = true,
+        updatesSilentlyWhenInstalled: Bool = false,
         isImported: @escaping ImportedCheck,
         importHandler: @escaping ImportHandler
     ) {
@@ -47,7 +48,8 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
             metadataStore: metadataStore,
-            shouldCheckForUpdates: shouldCheckForUpdates
+            shouldCheckForUpdates: shouldCheckForUpdates,
+            updatesSilentlyWhenInstalled: updatesSilentlyWhenInstalled
         )
     }
 
