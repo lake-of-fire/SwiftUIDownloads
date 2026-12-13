@@ -29,6 +29,7 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
         glossaryFTSEnabled: Bool = false,
         importOperationIdentifier: String? = nil,
         metadataStore: (any DownloadableMetadataStore)? = nil,
+        shouldCheckForUpdates: Bool = true,
         isImported: @escaping ImportedCheck,
         importHandler: @escaping ImportHandler
     ) {
@@ -45,7 +46,8 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
             localDestination: localDestination,
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
-            metadataStore: metadataStore
+            metadataStore: metadataStore,
+            shouldCheckForUpdates: shouldCheckForUpdates
         )
     }
 

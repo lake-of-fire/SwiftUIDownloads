@@ -536,7 +536,12 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     var isFromBackgroundAssetsDownloader: Bool? = nil
     public let metadataStore: any DownloadableMetadataStore
     private let downloadMetadataCache: DownloadMetadataCache
-    @MainActor public var shouldCheckForUpdates: Bool = true
+    private let shouldCheckForUpdatesLock = NSLock()
+    private var _shouldCheckForUpdates: Bool
+    @MainActor public var shouldCheckForUpdates: Bool {
+        get { shouldCheckForUpdatesLock.withLock { _shouldCheckForUpdates } }
+        set { shouldCheckForUpdatesLock.withLock { _shouldCheckForUpdates = newValue } }
+    }
     
     @MainActor
     @Published internal var downloadProgress: URLResourceDownloadTaskProgress = .uninitiated
@@ -680,7 +685,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         localDestinationChecksum: String? = nil,
         preservedLocalArtifactDirectories: Set<URL> = [],
         isFromBackgroundAssetsDownloader: Bool? = nil,
-        metadataStore: (any DownloadableMetadataStore)? = nil
+        metadataStore: (any DownloadableMetadataStore)? = nil,
+        shouldCheckForUpdates: Bool = true
     ) {
         self.url = url
         self.mirrorURL = mirrorURL
@@ -691,6 +697,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             preservedLocalArtifactDirectories.map(\.standardizedFileURL)
         )
         self.isFromBackgroundAssetsDownloader = isFromBackgroundAssetsDownloader
+        self._shouldCheckForUpdates = shouldCheckForUpdates
         let resolvedMetadataStore = metadataStore ?? UserDefaultsDownloadableMetadataStore()
         self.metadataStore = resolvedMetadataStore
         self.downloadMetadataCache = DownloadMetadataCache.shared(
@@ -1738,7 +1745,8 @@ public extension Downloadable {
         url: URL,
         localDestinationChecksum: String? = nil,
         preservedLocalArtifactDirectories: Set<URL> = [],
-        metadataStore: (any DownloadableMetadataStore)? = nil
+        metadataStore: (any DownloadableMetadataStore)? = nil,
+        shouldCheckForUpdates: Bool = true
     ) {
 //        let filename = filename ?? url.lastPathComponent.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? url.lastPathComponent
         let filename = filename ?? url.lastPathComponent
@@ -1750,7 +1758,8 @@ public extension Downloadable {
             localDestination: destination.directoryURL.appendingPathComponent(filename),
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
-            metadataStore: metadataStore
+            metadataStore: metadataStore,
+            shouldCheckForUpdates: shouldCheckForUpdates
         )
     }
     

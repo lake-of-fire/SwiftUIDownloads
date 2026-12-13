@@ -3271,4 +3271,184 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
     }
 #endif
 
+    func testUnchecksummedDownloadInitializedWithShouldCheckForUpdatesFalseSkipsRemoteHEADAndRedownload() async throws {
+        let directoryName = "swiftui-downloads-no-update-check-\(UUID().uuidString)"
+        let directory = DownloadDirectory.documents(
+            parentDirectoryName: directoryName,
+            groupIdentifier: nil
+        )
+        let root = directory.directoryURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "no-update-check-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let originalPayload = Data("installed-animcjk-archive".utf8)
+        let destination = root.appendingPathComponent("animcjk.tar")
+        try originalPayload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://no-update-check.test/animcjk-ja.tar.br"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let seedDownload = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            shouldCheckForUpdates: false
+        )
+        let seedSession = URLSession(configuration: .ephemeral)
+        defer { seedSession.invalidateAndCancel() }
+        let seedController = DownloadController(session: seedSession)
+        await seedController.finishDownload(
+            seedDownload,
+            etag: "\"old-etag\"",
+            updatesRemoteModifiedAt: true
+        )
+        XCTAssertNotNil(seedDownload.validInstalledArtifactReceipt())
+
+        let requests = HEADRequestCounter()
+        ModifiedHEADURLProtocol.didStart = {
+            requests.recordRequest()
+        }
+        defer { ModifiedHEADURLProtocol.didStart = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ModifiedHEADURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        // Exercise the DownloadDirectory convenience initializer + Set<Downloadable>
+        // overload matching AnimCJKStore.archiveDownloadable and ManabiReaderCore.ensureDownloads.
+        let relaunchedSetDownload = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            shouldCheckForUpdates: false
+        )
+        let setShouldCheck = await MainActor.run { relaunchedSetDownload.shouldCheckForUpdates }
+        XCTAssertFalse(setShouldCheck)
+
+        let setController = DownloadController(session: session)
+        await setController.ensureDownloaded(Set([relaunchedSetDownload]))
+
+        // Also exercise the [Downloadable] and single-download overloads plus designated init.
+        let relaunchedArrayDownload = Downloadable(
+            url: source,
+            name: "AnimCJK Kanji Animation",
+            localDestination: destination,
+            metadataStore: store,
+            shouldCheckForUpdates: false
+        )
+        let arrayController = DownloadController(session: session)
+        await arrayController.ensureDownloaded([relaunchedArrayDownload])
+
+        let relaunchedSingleDownload = Downloadable(
+            url: source,
+            name: "AnimCJK Kanji Animation",
+            localDestination: destination,
+            metadataStore: store,
+            shouldCheckForUpdates: false
+        )
+        let singleController = DownloadController(session: session)
+        await singleController.ensureDownloaded(download: relaunchedSingleDownload)
+
+        let importable = ImportableDownloadable(
+            url: source,
+            name: "Importable No Update Check",
+            localDestination: destination,
+            metadataStore: store,
+            shouldCheckForUpdates: false,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+        let importableShouldCheck = await MainActor.run { importable.shouldCheckForUpdates }
+        XCTAssertFalse(importableShouldCheck)
+
+        XCTAssertEqual(
+            requests.requestCount,
+            0,
+            "An already-installed unchecksummed download with shouldCheckForUpdates == false must not issue HEAD checks or redownload when server headers change"
+        )
+        XCTAssertEqual(try Data(contentsOf: destination), originalPayload)
+        let finalState = await MainActor.run {
+            (
+                relaunchedSetDownload.isFinishedProcessing,
+                relaunchedSetDownload.isActive,
+                relaunchedSetDownload.isFailed,
+                setController.isPending,
+                relaunchedArrayDownload.isFinishedProcessing,
+                relaunchedSingleDownload.isFinishedProcessing
+            )
+        }
+        XCTAssertTrue(finalState.0)
+        XCTAssertFalse(finalState.1)
+        XCTAssertFalse(finalState.2)
+        XCTAssertFalse(finalState.3)
+        XCTAssertTrue(finalState.4)
+        XCTAssertTrue(finalState.5)
+    }
+
+    func testShouldCheckForUpdatesFalseStillSupportsFreshInstallAndManualRedownload() async throws {
+        let directoryName = "swiftui-downloads-no-update-check-fresh-\(UUID().uuidString)"
+        let directory = DownloadDirectory.documents(
+            parentDirectoryName: directoryName,
+            groupIdentifier: nil
+        )
+        let root = directory.directoryURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "no-update-check-fresh-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let source = try XCTUnwrap(URL(string: "https://no-update-check-fresh.test/animcjk.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+        let download = Downloadable(
+            name: "AnimCJK Kanji Animation",
+            destination: directory,
+            filename: "animcjk.tar",
+            url: source,
+            metadataStore: store,
+            shouldCheckForUpdates: false
+        )
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SuccessfulGETURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+
+        // Fresh install: missing file must still download via ensureDownloaded(Set<Downloadable>).
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.localDestination.path))
+        await controller.ensureDownloaded(Set([download]))
+        let freshCompleted = try await download.awaitCompletionOrFailure()
+        XCTAssertTrue(freshCompleted)
+        XCTAssertEqual(
+            try Data(contentsOf: download.localDestination),
+            Data("get-response-payload".utf8)
+        )
+
+        // Manual redownload: explicit controller.download(...) must still replace the installed file.
+        try Data("stale-local-payload".utf8).write(to: download.localDestination)
+        await controller.download(download)
+        let redownloadCompleted = try await download.awaitCompletionOrFailure()
+        XCTAssertTrue(redownloadCompleted)
+        XCTAssertEqual(
+            try Data(contentsOf: download.localDestination),
+            Data("get-response-payload".utf8)
+        )
+    }
+
 }
