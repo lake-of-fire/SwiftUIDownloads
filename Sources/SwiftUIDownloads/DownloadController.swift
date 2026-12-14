@@ -1952,6 +1952,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         let id: UUID
         let task: Task<Void, Never>
         let completion: DownloadWorkCompletion
+        var isSilentUpdate = false
     }
     private struct SuccessfulDownloadMetadata: Sendable {
         let downloadedAt: Date
@@ -2024,6 +2025,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     private var checksumRecoveryTasks = [DownloadOperationKey: ProcessingTaskRecord]()
     private var downloadTasks = [DownloadOperationKey: ProcessingTaskRecord]()
     private var deferredSilentUpdateTasks = [DownloadOperationKey: ProcessingTaskRecord]()
+    private var interruptedSilentUpdates = Set<DownloadOperationKey>()
     private var remoteModificationTasks = [UUID: (
         key: DownloadOperationKey, task: Task<RemoteModificationCheckResult, Never>
     )]()
@@ -2054,6 +2056,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
 #if DEBUG
     /// Lets lifecycle tests hold a real drain after its owner snapshot.
     @DownloadActor var backgroundDrainDidCaptureWork: (@Sendable () async -> Void)?
+    @DownloadActor var deferredCheckWillStart: (@DownloadActor @Sendable () -> Void)?
 
     @DownloadActor
     func simulatePendingInstalledArtifactReceiptFileSystemNumberDrift(
@@ -2344,13 +2347,26 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     @DownloadActor
     private func cancelInFlightWorkImmediatelyForBackgroundIntent() {
         guard currentLifecycleIntent() == .background else { return }
+        _ = captureAndCancelBackgroundWork()
+    }
+
+    @DownloadActor
+    private func captureAndCancelBackgroundWork() -> (
+        work: [ProcessingTaskRecord], remoteChecks: [Task<RemoteModificationCheckResult, Never>]
+    ) {
         remoteModificationChecksPaused = true
         remoteModificationGeneration &+= 1
+        // Only lifecycle cancellation grants a retry. A user-cancelled check
+        // may still be draining when the app enters the background.
+        for (key, record) in deferredSilentUpdateTasks where !record.task.isCancelled {
+            interruptedSilentUpdates.insert(key)
+        }
         let work = Array(downloadTasks.values) + Array(processingTasks.values)
             + Array(checksumRecoveryTasks.values) + Array(deferredSilentUpdateTasks.values)
         let remoteChecks = remoteModificationTasks.values.map(\.task)
         work.forEach { $0.task.cancel() }
         remoteChecks.forEach { $0.cancel() }
+        return (work, remoteChecks)
     }
 
     @DownloadActor
@@ -2540,9 +2556,9 @@ public extension DownloadController {
             )
             guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             if initiatedOrCompleted, download is ImportableDownloadable {
-                if let activeWork = currentWork(for: download.id) {
-                    _ = await activeWork.completion.wait()
-                }
+                _ = await joinCurrentWorkIfNeeded(
+                    for: download.id, deferringSilentUpdateChecks: deferringSilentUpdateChecks
+                )
             }
         }
     }
@@ -2781,8 +2797,12 @@ extension DownloadController {
     }
 
     @DownloadActor
-    private func joinCurrentWorkIfNeeded(for key: DownloadOperationKey) async -> Bool {
+    private func joinCurrentWorkIfNeeded(
+        for key: DownloadOperationKey,
+        deferringSilentUpdateChecks: Bool = false
+    ) async -> Bool {
         guard let work = currentWork(for: key) else { return false }
+        if deferringSilentUpdateChecks && work.isSilentUpdate { return true }
         _ = await work.completion.wait()
         return true
     }
@@ -2791,18 +2811,31 @@ extension DownloadController {
     private func performCompatibleReplay(
         _ replay: Downloadable,
         owner: Downloadable,
+        deferringSilentUpdateChecks: Bool = false,
         whenIdle: @escaping @DownloadActor @Sendable () async -> Void
     ) async {
         guard !Task.isCancelled else { return }
         let work = currentWork(for: owner.id)
         let observation = await DownloadReplayObservation(owner: owner, replay: replay)
-        if let work {
+        if let work, !(deferringSilentUpdateChecks && work.isSilentUpdate) {
             _ = await work.completion.wait()
-        } else if !Task.isCancelled, admittedDownloads[owner.id] === owner {
+        } else if work == nil, !Task.isCancelled, admittedDownloads[owner.id] === owner {
             // Registration is not readiness. Dispatch the requested action with
             // its original options, and let its normal admission recheck work
             // which may have arrived during the main-actor observation hop.
             await whenIdle()
+        }
+        // A deferred check may be waiting for HEAD or already transferring.
+        // Retain observation through that producer's terminal publication
+        // without holding up startup or joining a subsequent transfer.
+        if deferringSilentUpdateChecks,
+           let silentWork = work ?? deferredSilentUpdateTasks[owner.id] ?? downloadTasks[owner.id],
+           silentWork.isSilentUpdate {
+            Task { @MainActor in
+                _ = await silentWork.completion.wait()
+                observation.stop(copyFinalState: true)
+            }
+            return
         }
         await observation.stop(copyFinalState: !Task.isCancelled)
     }
@@ -3050,14 +3083,9 @@ extension DownloadController {
         case .owner:
             break
         case .compatibleReplay(let owner):
-            if deferringSilentUpdateChecks,
-               owner.isUpdatingInstalledArtifact,
-               owner.isFinishedProcessing,
-               !owner.isFailed {
-                DownloadReplayObservation.copyState(from: owner, to: download)
-                return true
-            }
-            await performCompatibleReplay(download, owner: owner) {
+            await performCompatibleReplay(
+                download, owner: owner, deferringSilentUpdateChecks: deferringSilentUpdateChecks
+            ) {
                 _ = await self.ensureDownloaded(
                     download: owner,
                     deletingOrphansIn: deletingOrphansIn,
@@ -3073,13 +3101,9 @@ extension DownloadController {
         case .rejected:
             return false
         }
-        if deferringSilentUpdateChecks,
-           download.isUpdatingInstalledArtifact,
-           download.isFinishedProcessing,
-           !download.isFailed {
-            return true
-        }
-        if await joinCurrentWorkIfNeeded(for: download.id) { return true }
+        if await joinCurrentWorkIfNeeded(
+            for: download.id, deferringSilentUpdateChecks: deferringSilentUpdateChecks
+        ) { return true }
         guard !Task.isCancelled else { return false }
         var cachedArtifactSnapshot: LocalArtifactValidationSnapshot?
         if assuredDownloads.contains(download) && !failedDownloads.contains(download) {
@@ -3144,17 +3168,13 @@ extension DownloadController {
             guard !download.isFailed, download.isFinishedProcessing else {
                 return download.isFailed || download.isFinishedProcessing
             }
-            let updateCheckInterval = TimeInterval(60 * 60 * 2)
             // A checksum-pinned artifact whose local SHA-1 is already verified is
             // immutable for this descriptor; remote ETag/Last-Modified HEAD checks
             // cannot legally install different bytes and would only trigger spurious
             // redownloads when metadata is missing or server mtimes shift.
             let isPinnedAndVerified = download.localDestinationChecksum != nil
                 && (importedWithoutRetainedSource || download.hasVerifiedLocalDestinationChecksumMarker())
-            if shouldCheckForUpdates,
-               !isPinnedAndVerified,
-               download.lastCheckedETagAt == nil
-                || (download.lastCheckedETagAt ?? Date()).distance(to: Date()) > updateCheckInterval {
+            if shouldCheckForUpdates, !isPinnedAndVerified, updateCheckIsDue(for: download) {
                 let runSilently = download.updatesSilentlyWhenInstalled
                     && hasProcessableLocalArtifact
                     && !importedWithoutRetainedSource
@@ -3229,9 +3249,9 @@ extension DownloadController {
             _ = await existing.completion.wait()
             return
         }
-        if !isSilentUpdate,
-           let deferredRecord = deferredSilentUpdateTasks.removeValue(forKey: download.id) {
-            deferredRecord.task.cancel()
+        if !isSilentUpdate {
+            interruptedSilentUpdates.remove(download.id)
+            deferredSilentUpdateTasks.removeValue(forKey: download.id)?.task.cancel()
         }
         guard !Task.isCancelled,
               !isPausedForBackgrounding,
@@ -3293,7 +3313,7 @@ extension DownloadController {
             }
         }
         downloadTasks[download.id] = ProcessingTaskRecord(
-            id: downloadAttemptID, task: task, completion: completion
+            id: downloadAttemptID, task: task, completion: completion, isSilentUpdate: isSilentUpdate
         )
 
         await withTaskCancellationHandler(operation: {
@@ -3642,6 +3662,7 @@ extension DownloadController {
                 && (operationKeys == nil || operationKeys?.contains(key) == true)
                 && (sourceURL == nil || key.sourceURL == sourceURL)
         }
+        interruptedSilentUpdates = interruptedSilentUpdates.filter { !matches($0) }
         let records = downloadTasks.filter { matches($0.key) }
             .map(\.value)
             + processingTasks.filter { matches($0.key) }.map(\.value)
@@ -3698,15 +3719,9 @@ extension DownloadController {
         if lifecycleGeneration != nil, currentLifecycleIntent() != .background {
             return false
         }
-        remoteModificationChecksPaused = true
-        remoteModificationGeneration &+= 1
         // Capture before the first actor hop: registry cleanup or foreground
         // replacement must not change which producers this drain joins.
-        let work = Array(downloadTasks.values) + Array(processingTasks.values)
-            + Array(checksumRecoveryTasks.values) + Array(deferredSilentUpdateTasks.values)
-        let remoteChecks = remoteModificationTasks.values.map(\.task)
-        work.forEach { $0.task.cancel() }
-        remoteChecks.forEach { $0.cancel() }
+        let (work, remoteChecks) = captureAndCancelBackgroundWork()
 #if DEBUG
         await backgroundDrainDidCaptureWork?()
 #endif
@@ -3769,6 +3784,9 @@ extension DownloadController {
                 if !state.isFailed,
                    ((hasRecoverableFile && artifactSnapshot.isAdmissible)
                     || importedWithoutRetainedSource) {
+                    if interruptedSilentUpdates.contains(download.id), !importedWithoutRetainedSource {
+                        await resumeInterruptedSilentUpdate(for: download)
+                    }
                     continue
                 }
                 if importedWithoutRetainedSource {
@@ -3837,24 +3855,60 @@ extension DownloadController {
         checksumRedownloadAttempted.remove(downloadID)
     }
 
+    @MainActor
+    private func updateCheckIsDue(for download: Downloadable) -> Bool {
+        guard let lastCheck = download.lastCheckedETagAt else { return true }
+        return lastCheck.distance(to: Date()) > 2 * 60 * 60
+    }
+
+    @DownloadActor
+    private func resumeInterruptedSilentUpdate(for download: Downloadable) async {
+        // A direct foreground transition can overlap the previous drain.
+        if let previous = deferredSilentUpdateTasks[download.id], previous.task.isCancelled {
+            await previous.task.value
+        }
+        let due = await MainActor.run {
+            download.shouldCheckForUpdates && download.isFinishedProcessing
+                && !download.isFailed && updateCheckIsDue(for: download)
+        }
+        guard !Task.isCancelled, !isPausedForBackgrounding,
+              admittedDownloads[download.id] === download,
+              interruptedSilentUpdates.contains(download.id) else { return }
+        guard due else {
+            interruptedSilentUpdates.remove(download.id)
+            return
+        }
+        scheduleDeferredSilentUpdateCheck(for: download)
+    }
+
     @DownloadActor
     private func clearDeferredSilentUpdateTask(
         forDownloadID downloadID: DownloadOperationKey,
         taskID: UUID
     ) {
         guard deferredSilentUpdateTasks[downloadID]?.id == taskID else { return }
+        // A producer can observe background intent and retire before the
+        // cancellation drain gets its turn on DownloadActor.
+        if !Task.isCancelled && isPausedForBackgrounding {
+            interruptedSilentUpdates.insert(downloadID)
+        }
         deferredSilentUpdateTasks[downloadID] = nil
     }
 
     @DownloadActor
     private func scheduleDeferredSilentUpdateCheck(for download: Downloadable) {
-        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+        guard !Task.isCancelled else { return }
+        guard !isPausedForBackgrounding else {
+            interruptedSilentUpdates.insert(download.id)
+            return
+        }
         if deferredSilentUpdateTasks[download.id] != nil
             || downloadTasks[download.id] != nil
             || processingTasks[download.id] != nil
             || checksumRecoveryTasks[download.id] != nil {
             return
         }
+        interruptedSilentUpdates.remove(download.id)
         let taskID = UUID()
         let completion = DownloadWorkCompletion()
         let task = Task(priority: .utility) { @DownloadActor [weak self] in
@@ -3866,6 +3920,9 @@ extension DownloadController {
                 completion.finish()
             }
             guard let self else { return }
+#if DEBUG
+            self.deferredCheckWillStart?()
+#endif
             guard !Task.isCancelled, !self.isPausedForBackgrounding else { return }
             await self.performRemoteUpdateCheckAndUpdate(
                 for: download,
@@ -3876,7 +3933,8 @@ extension DownloadController {
         deferredSilentUpdateTasks[download.id] = ProcessingTaskRecord(
             id: taskID,
             task: task,
-            completion: completion
+            completion: completion,
+            isSilentUpdate: true
         )
     }
 

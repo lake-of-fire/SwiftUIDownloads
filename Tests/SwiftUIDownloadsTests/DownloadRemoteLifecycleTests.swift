@@ -4170,7 +4170,36 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         await fulfillment(of: [bgHeadStarted], timeout: 5.0)
         await bgController.cancelLongRunningWorkForBackgrounding()
         bgHeadRelease.signal()
+        let resumedHead = XCTestExpectation(description: "Foreground retries the interrupted check")
+        let resumedRelease = DispatchSemaphore(value: 0)
+        defer { resumedRelease.signal() }
+        let resumedPayload = Data("v3-after-foreground".utf8)
+        GatedDeferredHEADAndGETURLProtocol.configure(
+            payload: resumedPayload,
+            etag: "\"v3-etag\"",
+            lastModifiedHeader: "Thu, 02 Jan 2031 00:00:00 GMT",
+            onHEADStarted: { resumedHead.fulfill() },
+            headReleaseSemaphore: resumedRelease,
+            onGETStarted: nil,
+            getReleaseSemaphore: nil
+        )
+#if DEBUG
+        // Background again before the resumed producer's first suspension.
+        // The task exits before the queued drain can capture its registration.
+        let pausedBeforeCheck = expectation(description: "Re-entered background before HEAD")
+        await Task { @DownloadActor in
+            bgController.deferredCheckWillStart = { [weak bgController] in
+                bgController?.deferredCheckWillStart = nil
+                _ = bgController?.enqueueAppLifecycleTransition(.background)
+                pausedBeforeCheck.fulfill()
+            }
+        }.value
         await bgController.resumeRecoverableDownloadsAfterForegrounding()
+        await fulfillment(of: [pausedBeforeCheck], timeout: 5)
+        await bgController.enqueueAppLifecycleTransition(.background).value
+#endif
+        await bgController.resumeRecoverableDownloadsAfterForegrounding()
+        await fulfillment(of: [resumedHead], timeout: 5)
 
         let afterBG = await MainActor.run {
             (
@@ -4189,6 +4218,16 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertFalse(afterBG.isUpdating)
         XCTAssertFalse(afterBG.isPending)
         XCTAssertEqual(try Data(contentsOf: destination), updatedPayload)
+        resumedRelease.signal()
+        let resumedDeadline = Date().addingTimeInterval(5)
+        while Date() < resumedDeadline {
+            let done = await MainActor.run {
+                bgDownload.lastDownloadedETag == "\"v3-etag\"" && !bgDownload.isUpdatingInstalledArtifact
+            }
+            if done { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), resumedPayload)
     }
 
     func testCancellingDownloadCancelsPendingDeferredSilentUpdateTask() async throws {
@@ -4274,7 +4313,9 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         await fulfillment(of: [headStarted], timeout: 5.0)
 
         await controller.cancelInProgressDownload(download)
+        await controller.cancelLongRunningWorkForBackgrounding()
         headRelease.signal()
+        await controller.resumeRecoverableDownloadsAfterForegrounding()
         try await Task.sleep(nanoseconds: 150_000_000)
 
         XCTAssertEqual(
@@ -4298,6 +4339,14 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
     }
 
     func testEnsureDownloadedDeferringSilentUpdateChecksReturnsImmediatelyWhileSilentUpdateInFlight() async throws {
+        try await verifyDeferredReplay(importableArray: false)
+    }
+
+    func testImportableArrayDoesNotRejoinDeferredUpdateAndReplayFinishes() async throws {
+        try await verifyDeferredReplay(importableArray: true)
+    }
+
+    private func verifyDeferredReplay(importableArray: Bool) async throws {
         let directoryName = "swiftui-downloads-defer-inflight-\(UUID().uuidString)"
         let directory = DownloadDirectory.documents(
             parentDirectoryName: directoryName,
@@ -4321,14 +4370,21 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
             metadataCacheNamespace: suiteName
         )
 
-        let seedDownload = Downloadable(
-            name: "AnimCJK Kanji Animation",
-            destination: directory,
-            filename: "animcjk.tar",
-            url: source,
-            metadataStore: store,
-            updatesSilentlyWhenInstalled: true
-        )
+        func makeDescriptor() -> Downloadable {
+            if importableArray {
+                return ImportableDownloadable(
+                    url: source, name: "Imported archive", localDestination: destination,
+                    deleteAfterImport: false, importOperationIdentifier: "archive",
+                    metadataStore: store, updatesSilentlyWhenInstalled: true,
+                    isImported: { true }, importHandler: { _, _ in }
+                )
+            }
+            return Downloadable(
+                name: "AnimCJK Kanji Animation", destination: directory, filename: "animcjk.tar",
+                url: source, metadataStore: store, updatesSilentlyWhenInstalled: true
+            )
+        }
+        let seedDownload = makeDescriptor()
         let seedSession = URLSession(configuration: .ephemeral)
         defer { seedSession.invalidateAndCancel() }
         let seedController = DownloadController(session: seedSession)
@@ -4363,14 +4419,7 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        let download = Downloadable(
-            name: "AnimCJK Kanji Animation",
-            destination: directory,
-            filename: "animcjk.tar",
-            url: source,
-            metadataStore: store,
-            updatesSilentlyWhenInstalled: true
-        )
+        let download = makeDescriptor()
         let controller = DownloadController(session: session)
 
         await controller.ensureDownloaded(
@@ -4398,33 +4447,26 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         // must return immediately for both the owner descriptor and a compatible replay descriptor.
         let ownerReturned = XCTestExpectation(description: "Owner ensureDownloaded returned while silent update in flight")
         let ownerTask = Task {
-            await controller.ensureDownloaded(
-                download: download,
-                deferringSilentUpdateChecks: true
-            )
+            if importableArray {
+                await controller.ensureDownloaded([download], deferringSilentUpdateChecks: true)
+            } else {
+                await controller.ensureDownloaded(download: download, deferringSilentUpdateChecks: true)
+            }
             ownerReturned.fulfill()
         }
         await fulfillment(of: [ownerReturned], timeout: 2.0)
-        await ownerTask.value
 
-        let replayDownload = Downloadable(
-            name: "AnimCJK Kanji Animation",
-            destination: directory,
-            filename: "animcjk.tar",
-            url: source,
-            metadataStore: store,
-            updatesSilentlyWhenInstalled: true
-        )
+        let replayDownload = makeDescriptor()
         let replayReturned = XCTestExpectation(description: "Replay ensureDownloaded returned while silent update in flight")
         let replayTask = Task {
-            await controller.ensureDownloaded(
-                download: replayDownload,
-                deferringSilentUpdateChecks: true
-            )
+            if importableArray {
+                await controller.ensureDownloaded([replayDownload], deferringSilentUpdateChecks: true)
+            } else {
+                await controller.ensureDownloaded(download: replayDownload, deferringSilentUpdateChecks: true)
+            }
             replayReturned.fulfill()
         }
         await fulfillment(of: [replayReturned], timeout: 2.0)
-        await replayTask.value
 
         let replayReady = await MainActor.run {
             (replayDownload.isFinishedProcessing, replayDownload.isUpdatingInstalledArtifact, replayDownload.isFailed)
@@ -4435,15 +4477,24 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), originalPayload)
 
         getRelease.signal()
+        await ownerTask.value
+        await replayTask.value
         let finishDeadline = Date().addingTimeInterval(5.0)
         while Date() < finishDeadline {
             let finished = await MainActor.run {
                 download.lastDownloadedETag == "\"v2-etag\"" && !download.isUpdatingInstalledArtifact
+                    && !replayDownload.isUpdatingInstalledArtifact && !replayDownload.isActive
             }
             if finished { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertEqual(try Data(contentsOf: destination), updatedPayload)
+        let settled = await MainActor.run {
+            [download, replayDownload].allSatisfy {
+                $0.isFinishedProcessing && !$0.isActive && !$0.isUpdatingInstalledArtifact && !$0.isFailed
+            }
+        }
+        XCTAssertTrue(settled)
     }
 
 }
