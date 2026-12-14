@@ -135,4 +135,66 @@ final class BrotliFileDecompressorTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
         }
     }
+
+    func testDecompressFile_trailingGarbageBytesThrowsAndCleansUpOutput() throws {
+        let sourcePayload = Data("hello brotli payload".utf8)
+        var corrupted = try sourcePayload.compressed(using: COMPRESSION_BROTLI)
+        corrupted.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF])
+
+        let compressedURL = temporaryDirectoryURL.appendingPathComponent("trailing-garbage.br")
+        let decompressedURL = temporaryDirectoryURL.appendingPathComponent("trailing-garbage.bin")
+        try corrupted.write(to: compressedURL, options: .atomic)
+
+        XCTAssertThrowsError(
+            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+        ) { error in
+            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+                return XCTFail("Expected invalidBrotliData, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
+    }
+
+    func testDecompressFile_concatenatedBrotliStreamsThrowsAndCleansUpOutput() throws {
+        let firstStream = try Data("first stream".utf8).compressed(using: COMPRESSION_BROTLI)
+        let secondStream = try Data("second stream".utf8).compressed(using: COMPRESSION_BROTLI)
+        var concatenated = firstStream
+        concatenated.append(secondStream)
+
+        let compressedURL = temporaryDirectoryURL.appendingPathComponent("concatenated.br")
+        let decompressedURL = temporaryDirectoryURL.appendingPathComponent("concatenated.bin")
+        try concatenated.write(to: compressedURL, options: .atomic)
+
+        XCTAssertThrowsError(
+            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+        ) { error in
+            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+                return XCTFail("Expected invalidBrotliData, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
+
+        // Also verify trailing bytes past the 64 KiB input chunk boundary are rejected.
+        var state: UInt64 = 0x0123_4567_89AB_CDEF
+        let multiChunkPayload = Data((0..<(140 * 1024)).map { _ in
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return UInt8(truncatingIfNeeded: state >> 56)
+        })
+        var multiConcatenated = try multiChunkPayload.compressed(using: COMPRESSION_BROTLI)
+        XCTAssertGreaterThan(multiConcatenated.count, 64 * 1024)
+        multiConcatenated.append(secondStream)
+
+        let multiCompressedURL = temporaryDirectoryURL.appendingPathComponent("multi-concatenated.br")
+        let multiDecompressedURL = temporaryDirectoryURL.appendingPathComponent("multi-concatenated.bin")
+        try multiConcatenated.write(to: multiCompressedURL, options: .atomic)
+
+        XCTAssertThrowsError(
+            try BrotliFileDecompressor.decompressFile(at: multiCompressedURL, to: multiDecompressedURL)
+        ) { error in
+            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+                return XCTFail("Expected invalidBrotliData, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: multiDecompressedURL.path))
+    }
 }

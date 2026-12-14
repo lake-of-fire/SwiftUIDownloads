@@ -108,6 +108,14 @@ enum BrotliFileDecompressor {
                     throw BrotliFileDecompressionError.invalidBrotliData
                 }
             case COMPRESSION_STATUS_END:
+                if currentInputOffset < currentInputChunk.count {
+                    throw BrotliFileDecompressionError.invalidBrotliData
+                }
+                if !reachedEOF,
+                   let trailing = try inputHandle.read(upToCount: 1),
+                   !trailing.isEmpty {
+                    throw BrotliFileDecompressionError.invalidBrotliData
+                }
                 finished = true
             case COMPRESSION_STATUS_ERROR:
                 throw BrotliFileDecompressionError.invalidBrotliData

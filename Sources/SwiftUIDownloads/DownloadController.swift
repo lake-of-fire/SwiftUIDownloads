@@ -2830,7 +2830,8 @@ extension DownloadController {
         // A deferred check may be waiting for HEAD or already transferring.
         // Retain observation through that producer's terminal publication
         // without holding up startup or joining a subsequent transfer.
-        if deferringSilentUpdateChecks,
+        if !Task.isCancelled,
+           deferringSilentUpdateChecks,
            let silentWork = work ?? deferredSilentUpdateTasks[owner.id] ?? downloadTasks[owner.id],
            silentWork.isSilentUpdate {
             Task { @MainActor in

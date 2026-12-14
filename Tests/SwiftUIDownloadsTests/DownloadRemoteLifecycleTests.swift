@@ -4497,6 +4497,144 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertTrue(settled)
     }
 
+    @MainActor
+    func testCancelledDeferredSilentReplayStopsObservationWithoutMutatingReplayAfterCompletion() async throws {
+        let directoryName = "swiftui-downloads-cancel-silent-replay-\(UUID().uuidString)"
+        let directory = DownloadDirectory.documents(
+            parentDirectoryName: directoryName,
+            groupIdentifier: nil
+        )
+        let root = directory.directoryURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "cancel-silent-replay-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let v1Payload = Data("v1-installed-cancel-replay".utf8)
+        let v2Payload = Data("v2-updated-cancel-replay".utf8)
+        let destination = root.appendingPathComponent("animcjk.tar")
+        try v1Payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://cancel-silent-replay.test/animcjk.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        func makeDescriptor() -> Downloadable {
+            Downloadable(
+                name: "AnimCJK Kanji Animation",
+                destination: directory,
+                filename: "animcjk.tar",
+                url: source,
+                metadataStore: store,
+                updatesSilentlyWhenInstalled: true
+            )
+        }
+
+        let seedDownload = makeDescriptor()
+        let seedSession = URLSession(configuration: .ephemeral)
+        defer { seedSession.invalidateAndCancel() }
+        let seedController = DownloadController(session: seedSession)
+        await seedController.finishDownload(
+            seedDownload,
+            etag: "\"v1-etag\"",
+            updatesRemoteModifiedAt: false
+        )
+        seedDownload.lastCheckedETagAt = Date.distantPast
+        try await seedDownload.waitForDownloadMetadataPersistence()
+
+        let getStarted = XCTestExpectation(description: "Silent update GET started")
+        let getRelease = DispatchSemaphore(value: 0)
+        GatedDeferredHEADAndGETURLProtocol.configure(
+            payload: v2Payload,
+            etag: "\"v2-etag\"",
+            lastModifiedHeader: "Wed, 01 Jan 2031 00:00:00 GMT",
+            onHEADStarted: nil,
+            headReleaseSemaphore: nil,
+            onGETStarted: { getStarted.fulfill() },
+            getReleaseSemaphore: getRelease
+        )
+        defer {
+            getRelease.signal()
+            GatedDeferredHEADAndGETURLProtocol.reset()
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatedDeferredHEADAndGETURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let owner = makeDescriptor()
+        let controller = DownloadController(session: session)
+        await controller.ensureDownloaded(
+            download: owner,
+            deferringSilentUpdateChecks: true
+        )
+        await fulfillment(of: [getStarted], timeout: 5.0)
+        let waitUpdatingDeadline = Date().addingTimeInterval(5.0)
+        while Date() < waitUpdatingDeadline {
+            if owner.isUpdatingInstalledArtifact && owner.isFinishedProcessing && !owner.isFailed {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(owner.isUpdatingInstalledArtifact)
+
+        let replay = makeDescriptor()
+        var replayTask: Task<Void, Never>?
+        var didCancelTask = false
+        let cancelledDuringInit = expectation(description: "Replay cancelled synchronously during observation init")
+        let cancellable = replay.$isUpdatingInstalledArtifact
+            .filter { $0 }
+            .first()
+            .sink { _ in
+                if let task = replayTask {
+                    task.cancel()
+                    didCancelTask = true
+                }
+                cancelledDuringInit.fulfill()
+            }
+        defer { cancellable.cancel() }
+
+        replayTask = Task {
+            await controller.ensureDownloaded(
+                download: replay,
+                deferringSilentUpdateChecks: true
+            )
+        }
+        await fulfillment(of: [cancelledDuringInit], timeout: 5.0)
+        await replayTask?.value
+        XCTAssertTrue(didCancelTask)
+
+        // Initial copyState set these before cancellation; observation must now be stopped.
+        XCTAssertTrue(replay.isUpdatingInstalledArtifact)
+        XCTAssertTrue(replay.isActive)
+
+        getRelease.signal()
+        let finishDeadline = Date().addingTimeInterval(5.0)
+        while Date() < finishDeadline {
+            if owner.lastDownloadedETag == "\"v2-etag\"" && !owner.isUpdatingInstalledArtifact && !owner.isActive {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), v2Payload)
+        XCTAssertFalse(owner.isUpdatingInstalledArtifact)
+        XCTAssertFalse(owner.isActive)
+
+        // Drain any main-actor tasks that a leaked detached observer task would have scheduled.
+        await Task { @MainActor in }.value
+        await Task { @MainActor in }.value
+
+        XCTAssertTrue(
+            replay.isUpdatingInstalledArtifact,
+            "Cancelled deferred replay must stop observation instead of spawning a detached observer that mutates replay"
+        )
+        XCTAssertTrue(replay.isActive)
+    }
+
 }
 
 private final class SilentUpdateEmissionRecorder: @unchecked Sendable {
