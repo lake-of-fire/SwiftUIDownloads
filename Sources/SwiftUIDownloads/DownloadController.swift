@@ -1538,7 +1538,9 @@ final class DownloadDirectoryURLCache: @unchecked Sendable {
             }
         }
         let configuredRoot = Self.envValue("JVIDS_MANABI_DATA_ROOT")
-        let testAppGroupPath = Self.envValue("MANABI_TEST_APP_GROUP_DIR")
+        // Opting out of XCTest's container must also bypass the test plan's
+        // explicit app-group path so the injected provider owns resolution.
+        let testAppGroupPath = usesXCTestAppGroupOverride ? Self.envValue("MANABI_TEST_APP_GROUP_DIR") : nil
         let key = Key(
             directory: directory,
             configuredRoot: configuredRoot,
