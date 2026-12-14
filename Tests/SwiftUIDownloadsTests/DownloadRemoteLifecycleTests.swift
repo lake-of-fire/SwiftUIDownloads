@@ -3,6 +3,7 @@ import CryptoKit
 #if canImport(Darwin)
 import Darwin
 #endif
+import Compression
 import XCTest
 @testable import SwiftUIDownloads
 
@@ -2664,7 +2665,7 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let expectedPayload = Data("valid-decompressed-brotli-payload".utf8)
-        let compressedPayload = try XCTUnwrap((expectedPayload as NSData).brotliCompressed())
+        let compressedPayload = try expectedPayload.compressed(using: COMPRESSION_BROTLI)
         let destination = root.appendingPathComponent("archive.txt")
         let source = try XCTUnwrap(URL(string: "https://br-fallback.test/archive.txt.br"))
         let store = UserDefaultsDownloadableMetadataStore(
@@ -2717,7 +2718,7 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let expectedPayload = Data("verified-brotli-recovery-payload".utf8)
-        let compressedPayload = try XCTUnwrap((expectedPayload as NSData).brotliCompressed())
+        let compressedPayload = try expectedPayload.compressed(using: COMPRESSION_BROTLI)
         let destination = root.appendingPathComponent("archive.txt")
         try expectedPayload.write(to: destination)
         let source = try XCTUnwrap(URL(string: "https://br-isimported-guard.test/archive.txt.br"))
@@ -2815,7 +2816,7 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let payload = Data("installed-payload".utf8)
-        let compressedPayload = try XCTUnwrap((payload as NSData).brotliCompressed())
+        let compressedPayload = try payload.compressed(using: COMPRESSION_BROTLI)
         let destination = root.appendingPathComponent("archive.txt")
         try payload.write(to: destination)
         let source = try XCTUnwrap(URL(string: "https://processable-transient.test/archive.txt.br"))

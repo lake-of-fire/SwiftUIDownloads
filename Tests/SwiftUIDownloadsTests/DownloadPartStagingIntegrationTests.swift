@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import Brotli
+import Compression
 @testable import SwiftUIDownloads
 
 /// Exercises production Downloadable/DownloadController wiring; requires the
@@ -95,7 +95,7 @@ final class DownloadPartStagingIntegrationTests: XCTestCase {
         let source = f.root.appendingPathComponent("input.txt.br")
         let destination = f.root.appendingPathComponent("installed.txt")
         let payload = Data(repeating: 0x41, count: 1024)
-        let compressed = try XCTUnwrap((payload as NSData).brotliCompressed())
+        let compressed = try payload.compressed(using: COMPRESSION_BROTLI)
         try compressed.write(to: source)
         let download = ImportableDownloadable(
             url: source, name: "compressed", localDestination: destination,

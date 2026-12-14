@@ -1,7 +1,7 @@
 import CryptoKit
 import Combine
 import XCTest
-import Brotli
+import Compression
 @testable import SwiftUIDownloads
 
 private func sha1Hex(_ data: Data) -> String {
@@ -196,10 +196,7 @@ private actor CompressedAttemptExecutor {
     private let compressedPayload: Data
 
     init(payload: Data) throws {
-        guard let compressed = (payload as NSData).brotliCompressed() else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        compressedPayload = compressed
+        compressedPayload = try payload.compressed(using: COMPRESSION_BROTLI)
     }
 
     func execute(
@@ -262,10 +259,7 @@ private actor SequencedCompressedAttemptExecutor {
     init(payloads: [Data], cancelAfterAttempt: Int? = nil) throws {
         self.cancelAfterAttempt = cancelAfterAttempt
         compressedPayloads = try payloads.map { payload in
-            guard let compressed = (payload as NSData).brotliCompressed() else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            return compressed
+            try payload.compressed(using: COMPRESSION_BROTLI)
         }
     }
 
@@ -2268,7 +2262,7 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         let expectedPayload = Data("new-uncompressed-payload".utf8)
         let staleCompressedPayload = Data("old-compressed-payload".utf8)
         guard let staleCompressedBytes =
-                (staleCompressedPayload as NSData).brotliCompressed() else {
+                try? staleCompressedPayload.compressed(using: COMPRESSION_BROTLI) else {
             XCTFail("Expected stale test payload to be compressible")
             return
         }
@@ -2552,7 +2546,8 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDirectory) }
 
         let payload = Data("recoverable-compressed-payload".utf8)
-        guard let compressedPayload = (payload as NSData).brotliCompressed() else {
+        let compressedPayload = try payload.compressed(using: COMPRESSION_BROTLI)
+        if compressedPayload.isEmpty {
             XCTFail("Expected test payload to be compressible")
             return
         }

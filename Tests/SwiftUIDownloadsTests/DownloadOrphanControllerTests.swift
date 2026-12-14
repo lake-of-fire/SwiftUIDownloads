@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import Brotli
+import Compression
 @testable import SwiftUIDownloads
 
 private actor OrphanImportGate {
@@ -157,7 +157,7 @@ final class DownloadOrphanControllerTests: XCTestCase {
     func testStandaloneBrotliProcessorProtectsExpandedCandidateWithoutAssurance() async throws {
         let fixture = try fixture()
         let destination = fixture.root.appendingPathComponent("expanded.txt")
-        let compressed = try XCTUnwrap((Data("payload".utf8) as NSData).brotliCompressed())
+        let compressed = try Data("payload".utf8).compressed(using: COMPRESSION_BROTLI)
         let gate = OrphanImportGate()
         let entered = expectation(description: "Expanded importer entered")
         let finished = expectation(description: "Expanded processor finished")
