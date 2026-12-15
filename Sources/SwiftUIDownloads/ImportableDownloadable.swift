@@ -80,7 +80,8 @@ public final class ImportableDownloadable: Downloadable, @unchecked Sendable {
                 glossaryFTSEnabled: glossaryFTSEnabled,
                 importOperationIdentifier: importOperationIdentifier
             ),
-            decompressesBrotli: decompressesBrotli
+            decompressesBrotli: compressionFormat == .brotli,
+            decompressesXZ: compressionFormat == .lzma
         )
     }
 }

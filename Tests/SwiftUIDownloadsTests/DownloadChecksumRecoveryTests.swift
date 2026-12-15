@@ -2395,6 +2395,8 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         }
 
         let destinationURL = tempDirectory.appendingPathComponent("payload.json")
+        let sibling = destinationURL.appendingPathExtension("xz")
+        try staleCompressedPayload.write(to: sibling)
         let download = Downloadable(
             url: URL(string: "https://swiftui-downloads-staged.test/uncompressed.json")!,
             name: "Uncompressed stale-cache update",
@@ -2434,6 +2436,7 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: download.compressedFileURL.path)
         )
+        XCTAssertEqual(try Data(contentsOf: sibling), staleCompressedPayload)
         let attemptCount = await attemptExecutor.recordedAttemptCount()
         XCTAssertEqual(attemptCount, 1)
     }
