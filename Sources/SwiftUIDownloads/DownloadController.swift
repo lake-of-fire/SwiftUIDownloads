@@ -1484,16 +1484,6 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     }
 }
 
-// Serialize the memory-intensive XZ decodes without blocking waiting tasks.
-// No suspension inside decode, so only one dictionary buffer is live at a time.
-private actor XZDecoder {
-    static let shared = XZDecoder()
-
-    func decode(_ download: Downloadable, at url: URL, operationID: UUID) throws -> URL {
-        try download.decompressCandidate(at: url, operationID: operationID)
-    }
-}
-
 final class DownloadDirectoryURLCache: @unchecked Sendable {
     static let shared = DownloadDirectoryURLCache()
 
@@ -4841,26 +4831,27 @@ extension DownloadController {
                 }()
             }
             if let compressedCandidateURL {
-                let decompressTask = Task.detached(priority: .utility) {
-
-                    if download.compressionFormat == .lzma {
-                        return try await XZDecoder.shared.decode(
-                            download, at: compressedCandidateURL, operationID: processingTaskID
+                let runDecompression: @Sendable () async throws -> URL = {
+                    let decompressTask = Task.detached(priority: .utility) {
+                        try download.decompressCandidate(
+                            at: compressedCandidateURL,
+                            operationID: processingTaskID
                         )
                     }
-                    return try download.decompressCandidate(
-                        at: compressedCandidateURL,
-                        operationID: processingTaskID
+                    return try await withTaskCancellationHandler(
+                        operation: {
+                            try await decompressTask.value
+                        },
+                        onCancel: {
+                            decompressTask.cancel()
+                        }
                     )
                 }
-                stagedUncompressedFileURL = try await withTaskCancellationHandler(
-                    operation: {
-                        try await decompressTask.value
-                    },
-                    onCancel: {
-                        decompressTask.cancel()
-                    }
-                )
+                if download.compressionFormat == .lzma {
+                    stagedUncompressedFileURL = try await LZMADecompressionConcurrencyGate.shared.withPermit(runDecompression)
+                } else {
+                    stagedUncompressedFileURL = try await runDecompression()
+                }
                 try Task.checkCancellation()
             }
 

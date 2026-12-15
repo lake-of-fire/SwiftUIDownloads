@@ -1,7 +1,7 @@
 import Foundation
 import Compression
 
-enum DownloadCompressionFormat: String, Sendable {
+enum DownloadCompressionFormat: String, CaseIterable, Sendable {
     case brotli = "br"
     case lzma = "xz"
 
@@ -44,6 +44,80 @@ enum DownloadDecompressionError: LocalizedError {
         case .lzma:
             return .invalidLZMAData
         }
+    }
+}
+
+/// Cancellable async permit gate so concurrent LZMA decompressions stay bounded
+/// without blocking Swift Concurrency's cooperative thread pool.
+actor LZMADecompressionConcurrencyGate {
+    // Cap at 1 concurrent LZMA decoder so `xz -9` (64 MiB dictionary) stays well within
+    // iOS memory budgets when multiple dictionary downloads complete together.
+    static let shared = LZMADecompressionConcurrencyGate(maxConcurrent: 1)
+
+    private let maxConcurrent: Int
+    private var inFlight = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func withPermit<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        try await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func acquire() async throws {
+        try Task.checkCancellation()
+        if inFlight < maxConcurrent {
+            inFlight += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler(
+            operation: {
+                try await self.waitForPermit(id: waiterID)
+            },
+            onCancel: {
+                Task {
+                    await self.cancelWaiter(id: waiterID)
+                }
+            }
+        )
+    }
+
+    private func waitForPermit(id waiterID: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if inFlight < maxConcurrent {
+                inFlight += 1
+                continuation.resume()
+                return
+            }
+            waiters.append((id: waiterID, continuation: continuation))
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        inFlight = max(0, inFlight - 1)
     }
 }
 

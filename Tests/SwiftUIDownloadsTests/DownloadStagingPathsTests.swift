@@ -104,8 +104,10 @@ final class DownloadStagingPathsTests: XCTestCase {
         for name in [
             "book.downloading.\(operation).epub",
             "book.downloading.\(operation).epub.br",
+            "book.downloading.\(operation).epub.xz",
             "book.epub.downloading.\(operation).epub",
             "book.epub.downloading.\(operation).epub.br",
+            "book.epub.downloading.\(operation).epub.xz",
             "book.epub.decompressing.\(operation)",
         ] {
             let url = paths.destination.deletingLastPathComponent().appendingPathComponent(name)
@@ -116,7 +118,7 @@ final class DownloadStagingPathsTests: XCTestCase {
 
     func testLegacyExtensionlessTransfersAreRecognized() {
         let paths = paths("book")
-        for suffix in ["", ".br"] {
+        for suffix in ["", ".br", ".xz"] {
             let url = paths.destination.deletingLastPathComponent()
                 .appendingPathComponent("book.downloading.\(operation)" + suffix)
             XCTAssertTrue(DownloadStagingPaths.isDownloadArtifact(url))
@@ -129,6 +131,7 @@ final class DownloadStagingPathsTests: XCTestCase {
         let root = paths.destination.deletingLastPathComponent()
         for name in [
             "book.downloading.\(operation).zip",
+            "book.downloading.\(operation).zip.xz",
             "book.epub.extra.downloading.\(operation).epub",
             "book.zip.decompressing.\(operation)",
             "book.epub.downloading.\(operation).zip",
