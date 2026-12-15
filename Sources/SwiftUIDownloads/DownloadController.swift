@@ -399,6 +399,7 @@ public struct DownloadExecutionConfigurationSignature: Hashable, Sendable {
     public let kind: DownloadExecutionKind
     public let decompressesBrotli: Bool
     public let decompressesXZ: Bool
+    public let recoversLegacyBrotli: Bool
 
     public init(
         mirrorURL: URL?,
@@ -407,7 +408,8 @@ public struct DownloadExecutionConfigurationSignature: Hashable, Sendable {
         metadataCacheNamespace: String,
         kind: DownloadExecutionKind,
         decompressesBrotli: Bool = false,
-        decompressesXZ: Bool = false
+        decompressesXZ: Bool = false,
+        recoversLegacyBrotli: Bool = false
     ) {
         self.mirrorURL = mirrorURL.map(DownloadOperationKey.standardizedSourceURL)
         self.localDestinationChecksum = Self.normalizedOptionalString(
@@ -423,6 +425,7 @@ public struct DownloadExecutionConfigurationSignature: Hashable, Sendable {
         self.kind = kind
         self.decompressesBrotli = decompressesBrotli
         self.decompressesXZ = decompressesXZ
+        self.recoversLegacyBrotli = recoversLegacyBrotli
     }
 
     static func normalizedOptionalString(
@@ -466,6 +469,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     public let name: String
     public let localDestination: URL
     let compressionFormat: DownloadCompressionFormat?
+    fileprivate let legacyBrotliURL: URL?
     var isCompressedDownload: Bool { compressionFormat != nil }
     /// If the file is compressed, this is the post-decompression checksum.
     public let localDestinationChecksum: String?
@@ -512,7 +516,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             metadataCacheNamespace: metadataStore.metadataCacheNamespace,
             kind: .download,
             decompressesBrotli: compressionFormat == .brotli,
-            decompressesXZ: compressionFormat == .lzma
+            decompressesXZ: compressionFormat == .lzma,
+            recoversLegacyBrotli: legacyBrotliURL != nil
         )
     }
 
@@ -624,7 +629,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         preservedLocalArtifactDirectories: Set<URL> = [],
         isFromBackgroundAssetsDownloader: Bool? = nil,
         metadataStore: (any DownloadableMetadataStore)? = nil,
-        transferPolicy: DownloadTransferPolicy = .inferFromSourceURL
+        transferPolicy: DownloadTransferPolicy = .inferFromSourceURL,
+        recoverLegacyBrotli: Bool = false
     ) {
         self.url = url
         self.mirrorURL = mirrorURL
@@ -632,6 +638,10 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         self.localDestination = localDestination
         self.compressionFormat = transferPolicy == .inferFromSourceURL
             ? DownloadCompressionFormat(pathExtension: url.pathExtension) : nil
+        // Only explicitly migrated, checksum-pinned XZ assets own a .br sibling.
+        self.legacyBrotliURL = recoverLegacyBrotli && compressionFormat == .lzma
+            && localDestinationChecksum?.isEmpty == false
+            ? localDestination.appendingPathExtension("br") : nil
         self.localDestinationChecksum = localDestinationChecksum
         self.preservedLocalArtifactDirectories = Set(
             preservedLocalArtifactDirectories.map(\.standardizedFileURL)
@@ -659,6 +669,20 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     
     public var compressedFileURL: URL {
         return localDestination.appendingPathExtension(compressionFormat?.pathExtension ?? "br")
+    }
+
+    fileprivate var localArchive: URL? {
+        guard isCompressedDownload else { return nil }
+        if FileManager.default.fileExists(atPath: compressedFileURL.path) { return compressedFileURL }
+        guard !FileManager.default.fileExists(atPath: localDestination.path) else { return nil }
+        return cachedLegacyBrotliURL
+    }
+
+    fileprivate var cachedLegacyBrotliURL: URL? {
+        guard let legacyBrotliURL,
+              let values = try? legacyBrotliURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false else { return nil }
+        return legacyBrotliURL
     }
 
     public var checksumVerificationMarkerURL: URL {
@@ -711,8 +735,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             return localDestinationChecksum != nil
                 || validInstalledArtifactReceipt() != nil
         }
-        return isCompressedDownload
-            && FileManager.default.fileExists(atPath: compressedFileURL.path)
+        return localArchive != nil
     }
 
     func validInstalledArtifactReceipt() -> InstalledArtifactReceipt? {
@@ -1071,7 +1094,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     @DownloadActor
     public func existsLocally() async -> Bool {
         FileManager.default.fileExists(atPath: localDestination.path)
-            || (isCompressedDownload && FileManager.default.fileExists(atPath: compressedFileURL.path))
+            || localArchive != nil
     }
 
     /// Validates an installed artifact away from the main actor. Callers that
@@ -1226,7 +1249,8 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         operationID: UUID = UUID()
     ) throws -> URL {
         try Task.checkCancellation()
-        guard let format = compressionFormat else { throw CocoaError(.fileReadUnsupportedScheme) }
+        guard let format = compressedCandidateURL == legacyBrotliURL ? .brotli : compressionFormat
+        else { throw CocoaError(.fileReadUnsupportedScheme) }
         if FileManager.default.fileExists(atPath: compressedCandidateURL.path) {
             let compressedFileSize: Int
             do {
@@ -1441,7 +1465,8 @@ public extension Downloadable {
         url: URL,
         localDestinationChecksum: String? = nil,
         preservedLocalArtifactDirectories: Set<URL> = [],
-        metadataStore: (any DownloadableMetadataStore)? = nil
+        metadataStore: (any DownloadableMetadataStore)? = nil,
+        recoverLegacyBrotli: Bool = false
     ) {
 //        let filename = filename ?? url.lastPathComponent.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? url.lastPathComponent
         let filename = filename ?? url.lastPathComponent
@@ -1453,7 +1478,8 @@ public extension Downloadable {
             localDestination: destination.directoryURL.appendingPathComponent(filename),
             localDestinationChecksum: localDestinationChecksum,
             preservedLocalArtifactDirectories: preservedLocalArtifactDirectories,
-            metadataStore: metadataStore
+            metadataStore: metadataStore,
+            recoverLegacyBrotli: recoverLegacyBrotli
         )
     }
     
@@ -1991,6 +2017,11 @@ public extension DownloadController {
             .union(activeTransferStagingURLs)
             .union(liveDownloads.map(\.url).filter(\.isFileURL))
         for download in retainedDownloads {
+            // The sweep precedes recovery. Keep the old archive until the
+            // expanded file has a verified checksum, including across cancellation.
+            if let legacy = download.legacyBrotliURL, !download.hasVerifiedLocalDestinationChecksumMarker() {
+                saveFiles.insert(legacy)
+            }
             if let processingTaskID = processingTasks[download.id]?.id {
                 saveFiles.insert(download.decompressionStagingURL(operationID: processingTaskID))
             }
@@ -2058,6 +2089,9 @@ public extension DownloadController {
 
         completionMetadataRetryDownloadIDs.remove(download.id)
         clearDownloadStatusObservers(forDownloadID: download.id)
+        if let legacy = download.cachedLegacyBrotliURL {
+            try FileManager.default.removeItemIfPresent(at: legacy)
+        }
         try removeAllLocalArtifacts(
             for: download,
             includingDestination: true,
@@ -3492,10 +3526,7 @@ extension DownloadController {
         }
         let compressedCandidateURL: URL?
         if download.isCompressedDownload {
-            compressedCandidateURL = transferredCompressedFileURL
-                ?? (FileManager.default.fileExists(
-                    atPath: download.compressedFileURL.path
-                ) ? download.compressedFileURL : nil)
+            compressedCandidateURL = transferredCompressedFileURL ?? download.localArchive
         } else {
             // An uncompressed transfer must never be shadowed by a stale
             // compressed cache left by an earlier archive version.
@@ -3896,18 +3927,21 @@ extension DownloadController {
                     return true
                 }
             }()
-            if requiresCleanChecksumRedownload(error)
+            let recoveringLegacy = compressedCandidateURL != nil && compressedCandidateURL == download.legacyBrotliURL
+            let invalidLegacyArchive = recoveringLegacy && (error is DownloadCompressedPayloadValidationError
+                || (error as? DownloadDecompressionError) == .invalidBrotliData)
+            if (requiresCleanChecksumRedownload(error) || invalidLegacyArchive)
                 && !lostInstalledFileOwnership
                 && download.localDestinationChecksum != nil
                 && (!finishStartedWithCompressedFile
-                    || transferredCompressedFileURL != nil)
+                    || transferredCompressedFileURL != nil || recoveringLegacy)
                 && !checksumRedownloadAttempted.contains(download.id) {
                 let transferResult = await retryDownloadAfterChecksumFailure(
                     download,
                     etag: etag,
                     remoteModifiedAt: remoteModifiedAt,
                     updatesRemoteModifiedAt: updatesRemoteModifiedAt,
-                    preserveInstalledDestination: stagedUncompressedFileURL != nil,
+                    preserveInstalledDestination: stagedUncompressedFileURL != nil || recoveringLegacy,
                     originalInstalledFileIdentity: processingFileOwnership.flatMap {
                         $0.url == download.localDestination ? $0.identity : nil
                     }

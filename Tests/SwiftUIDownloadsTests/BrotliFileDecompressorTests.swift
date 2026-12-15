@@ -265,6 +265,64 @@ final class BrotliFileDecompressorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
     }
 
+    @MainActor
+    func testOfflineUpgradeRecoversCachedBrotliBeforeOrphanSweep() async throws {
+        try await verifyArchiveUpgrade(corruptArchive: nil)
+    }
+
+    @MainActor
+    func testDamagedBrotliRetriesWithXZ() async throws {
+        try await verifyArchiveUpgrade(corruptArchive: Data("not brotli".utf8))
+    }
+
+    @MainActor
+    func testWrongBrotliChecksumRetriesWithXZ() async throws {
+        try await verifyArchiveUpgrade(corruptArchive: Data("old".utf8).compressed(using: COMPRESSION_BROTLI))
+    }
+
+    @MainActor
+    private func verifyArchiveUpgrade(corruptArchive: Data?) async throws {
+        let suite = "LegacyArchiveTests-\(UUID().uuidString)"
+        let directory = DownloadDirectory.appSupport(parentDirectoryName: suite, groupIdentifier: nil)
+        let root = directory.directoryURL
+        guard root.lastPathComponent == suite else { return XCTFail("Expected an isolated download directory") }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = UserDefaultsDownloadableMetadataStore(userDefaults: defaults, metadataCacheNamespace: suite)
+        let remote = temporaryDirectoryURL.appendingPathComponent("dictionary.xz")
+        let destination = root.appendingPathComponent("dictionary.realm")
+        let legacy = destination.appendingPathExtension("br")
+        let orphan = root.appendingPathComponent("unused.br")
+        let payload = Data("Manabi dictionary fixture".utf8)
+        let checksum = Insecure.SHA1.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        if let corruptArchive {
+            try corruptArchive.write(to: legacy)
+            try payload.compressed(using: COMPRESSION_LZMA).write(to: remote)
+        } else {
+            try payload.compressed(using: COMPRESSION_BROTLI).write(to: legacy)
+        }
+        try Data().write(to: orphan)
+        let download = Downloadable(url: remote, name: suite, localDestination: destination,
+                                    localDestinationChecksum: checksum, metadataStore: store, recoverLegacyBrotli: true)
+        let plain = Downloadable(url: remote, name: suite, localDestination: destination,
+                                 localDestinationChecksum: checksum, metadataStore: store)
+        XCTAssertFalse(plain.hasProcessableLocalArtifact())
+        XCTAssertNotEqual(download.executionConfigurationSignature, plain.executionConfigurationSignature)
+        XCTAssertTrue(download.hasProcessableLocalArtifact())
+        download.shouldCheckForUpdates = false
+        let controller = DownloadController()
+        await controller.ensureDownloaded(download: download, deletingOrphansIn: [directory])
+        let finished = try await download.awaitCompletionOrFailure()
+        XCTAssertTrue(finished)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
+        try await controller.deleteOrphanFiles(in: [directory], excluding: [download])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
     func testChecksumPinnedInstallSurvivesArchiveFormatChange() async throws {
         // Generated with xz -6, using the same CRC64 and LZMA2 settings as the dictionary CDN.
         let payload = Data("Manabi dictionary fixture".utf8)

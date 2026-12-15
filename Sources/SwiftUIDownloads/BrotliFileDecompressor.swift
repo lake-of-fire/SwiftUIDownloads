@@ -22,7 +22,7 @@ enum DownloadCompressionFormat: String, Sendable {
     }
 }
 
-enum DownloadDecompressionError: LocalizedError {
+enum DownloadDecompressionError: LocalizedError, Equatable {
     case failedToCreateOutputFile(URL)
     case invalidBrotliData
     case invalidLZMAData
