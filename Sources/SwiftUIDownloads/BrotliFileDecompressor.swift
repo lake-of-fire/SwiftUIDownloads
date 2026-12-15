@@ -1,9 +1,30 @@
 import Foundation
 import Compression
 
-enum BrotliFileDecompressionError: LocalizedError {
+enum DownloadCompressionFormat: String, Sendable {
+    case brotli = "br"
+    case lzma = "xz"
+
+    init?(pathExtension: String) {
+        self.init(rawValue: pathExtension.lowercased())
+    }
+
+    var pathExtension: String { rawValue }
+
+    var compressionAlgorithm: compression_algorithm {
+        switch self {
+        case .brotli:
+            return COMPRESSION_BROTLI
+        case .lzma:
+            return COMPRESSION_LZMA
+        }
+    }
+}
+
+enum DownloadDecompressionError: LocalizedError {
     case failedToCreateOutputFile(URL)
     case invalidBrotliData
+    case invalidLZMAData
 
     var errorDescription: String? {
         switch self {
@@ -11,20 +32,35 @@ enum BrotliFileDecompressionError: LocalizedError {
             return "Failed to create decompression output file at \(url.path)"
         case .invalidBrotliData:
             return "Invalid Brotli data"
+        case .invalidLZMAData:
+            return "Invalid LZMA data"
+        }
+    }
+
+    static func invalidData(for format: DownloadCompressionFormat) -> Self {
+        switch format {
+        case .brotli:
+            return .invalidBrotliData
+        case .lzma:
+            return .invalidLZMAData
         }
     }
 }
 
-/// Streams Brotli decompression from disk to disk using Apple's native `Compression` framework.
-enum BrotliFileDecompressor {
+/// Streams Brotli or LZMA (`.xz`) decompression from disk to disk using Apple's native `Compression` framework.
+enum DownloadFileDecompressor {
     private static let inputChunkSize = 64 * 1024
     private static let outputChunkSize = 64 * 1024
 
-    static func decompressFile(at sourceURL: URL, to destinationURL: URL) throws {
+    static func decompressFile(
+        at sourceURL: URL,
+        to destinationURL: URL,
+        format: DownloadCompressionFormat = .brotli
+    ) throws {
         try Task.checkCancellation()
         try createDestinationDirectory(for: destinationURL)
         guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil) else {
-            throw BrotliFileDecompressionError.failedToCreateOutputFile(destinationURL)
+            throw DownloadDecompressionError.failedToCreateOutputFile(destinationURL)
         }
         var didComplete = false
         defer {
@@ -48,9 +84,9 @@ enum BrotliFileDecompressor {
             src_size: 0,
             state: nil
         )
-        let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI)
+        let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, format.compressionAlgorithm)
         guard initStatus != COMPRESSION_STATUS_ERROR else {
-            throw BrotliFileDecompressionError.invalidBrotliData
+            throw DownloadDecompressionError.invalidData(for: format)
         }
         defer { compression_stream_destroy(&stream) }
 
@@ -105,22 +141,20 @@ enum BrotliFileDecompressor {
             switch status {
             case COMPRESSION_STATUS_OK:
                 if produced == 0 && consumed == 0 && (reachedEOF || remaining > 0) {
-                    throw BrotliFileDecompressionError.invalidBrotliData
+                    throw DownloadDecompressionError.invalidData(for: format)
                 }
             case COMPRESSION_STATUS_END:
                 if currentInputOffset < currentInputChunk.count {
-                    throw BrotliFileDecompressionError.invalidBrotliData
+                    throw DownloadDecompressionError.invalidData(for: format)
                 }
                 if !reachedEOF,
                    let trailing = try inputHandle.read(upToCount: 1),
                    !trailing.isEmpty {
-                    throw BrotliFileDecompressionError.invalidBrotliData
+                    throw DownloadDecompressionError.invalidData(for: format)
                 }
                 finished = true
-            case COMPRESSION_STATUS_ERROR:
-                throw BrotliFileDecompressionError.invalidBrotliData
             default:
-                throw BrotliFileDecompressionError.invalidBrotliData
+                throw DownloadDecompressionError.invalidData(for: format)
             }
         }
         didComplete = true

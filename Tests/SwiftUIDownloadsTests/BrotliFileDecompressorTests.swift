@@ -1,4 +1,5 @@
 import Compression
+import CryptoKit
 import XCTest
 @testable import SwiftUIDownloads
 
@@ -25,7 +26,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         let decompressedURL = temporaryDirectoryURL.appendingPathComponent("payload.bin")
         try compressedPayload.write(to: compressedURL, options: .atomic)
 
-        try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+        try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
 
         let result = try Data(contentsOf: decompressedURL)
         XCTAssertEqual(result, sourcePayload)
@@ -37,7 +38,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try Data("not brotli".utf8).write(to: compressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
     }
@@ -48,7 +49,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try Data().write(to: compressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
     }
@@ -59,7 +60,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         let decompressedURL = temporaryDirectoryURL.appendingPathComponent("valid-empty.bin")
         try compressedPayload.write(to: compressedURL, options: .atomic)
 
-        try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+        try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
 
         let result = try Data(contentsOf: decompressedURL)
         XCTAssertTrue(result.isEmpty)
@@ -80,7 +81,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try truncated.write(to: compressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: decompressedURL.path))
     }
@@ -93,7 +94,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         let exactDst = temporaryDirectoryURL.appendingPathComponent("exact.bin")
         try exactCompressed.write(to: exactSrc, options: .atomic)
 
-        try BrotliFileDecompressor.decompressFile(at: exactSrc, to: exactDst)
+        try DownloadFileDecompressor.decompressFile(at: exactSrc, to: exactDst)
         XCTAssertEqual(try Data(contentsOf: exactDst), exactChunkPayload)
 
         // Incompressible payload whose compressed form exceeds the 64 KiB input chunk size
@@ -108,7 +109,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
         let multiDst = temporaryDirectoryURL.appendingPathComponent("multi.bin")
         try multiCompressed.write(to: multiSrc, options: .atomic)
 
-        try BrotliFileDecompressor.decompressFile(at: multiSrc, to: multiDst)
+        try DownloadFileDecompressor.decompressFile(at: multiSrc, to: multiDst)
         XCTAssertEqual(try Data(contentsOf: multiDst), multiChunkPayload)
     }
 
@@ -124,7 +125,7 @@ final class BrotliFileDecompressorTests: XCTestCase {
             while !Task.isCancelled {
                 await Task.yield()
             }
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         }
         task.cancel()
 
@@ -146,9 +147,9 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try corrupted.write(to: compressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         ) { error in
-            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+            guard case DownloadDecompressionError.invalidBrotliData = error else {
                 return XCTFail("Expected invalidBrotliData, got \(error)")
             }
         }
@@ -166,9 +167,9 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try concatenated.write(to: compressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL)
         ) { error in
-            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+            guard case DownloadDecompressionError.invalidBrotliData = error else {
                 return XCTFail("Expected invalidBrotliData, got \(error)")
             }
         }
@@ -189,12 +190,94 @@ final class BrotliFileDecompressorTests: XCTestCase {
         try multiConcatenated.write(to: multiCompressedURL, options: .atomic)
 
         XCTAssertThrowsError(
-            try BrotliFileDecompressor.decompressFile(at: multiCompressedURL, to: multiDecompressedURL)
+            try DownloadFileDecompressor.decompressFile(at: multiCompressedURL, to: multiDecompressedURL)
         ) { error in
-            guard case BrotliFileDecompressionError.invalidBrotliData = error else {
+            guard case DownloadDecompressionError.invalidBrotliData = error else {
                 return XCTFail("Expected invalidBrotliData, got \(error)")
             }
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: multiDecompressedURL.path))
+    }
+
+    func testDecompressFile_streamedLZMARoundTripAndRejection() throws {
+        var state: UInt64 = 0x0F1E_2D3C_4B5A_6978
+        let sourcePayload = Data((0..<(256 * 1024)).map { index in
+            if index % 4 == 0 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+            }
+            return UInt8(truncatingIfNeeded: state >> ((index % 4) * 8))
+        })
+        let compressedPayload = try sourcePayload.compressed(using: COMPRESSION_LZMA)
+
+        let compressedURL = temporaryDirectoryURL.appendingPathComponent("payload.xz")
+        let decompressedURL = temporaryDirectoryURL.appendingPathComponent("payload.bin")
+        try compressedPayload.write(to: compressedURL, options: .atomic)
+
+        try DownloadFileDecompressor.decompressFile(at: compressedURL, to: decompressedURL, format: .lzma)
+        XCTAssertEqual(try Data(contentsOf: decompressedURL), sourcePayload)
+
+        let invalidURL = temporaryDirectoryURL.appendingPathComponent("invalid.xz")
+        let invalidOutURL = temporaryDirectoryURL.appendingPathComponent("invalid.bin")
+        try Data("not xz".utf8).write(to: invalidURL, options: .atomic)
+        XCTAssertThrowsError(
+            try DownloadFileDecompressor.decompressFile(at: invalidURL, to: invalidOutURL, format: .lzma)
+        ) { error in
+            guard case DownloadDecompressionError.invalidLZMAData = error else {
+                return XCTFail("Expected invalidLZMAData, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: invalidOutURL.path))
+
+        var trailing = compressedPayload
+        trailing.append(contentsOf: [0x01, 0x02, 0x03, 0x04])
+        let trailingURL = temporaryDirectoryURL.appendingPathComponent("trailing.xz")
+        let trailingOutURL = temporaryDirectoryURL.appendingPathComponent("trailing.bin")
+        try trailing.write(to: trailingURL, options: .atomic)
+        XCTAssertThrowsError(
+            try DownloadFileDecompressor.decompressFile(at: trailingURL, to: trailingOutURL, format: .lzma)
+        ) { error in
+            guard case DownloadDecompressionError.invalidLZMAData = error else {
+                return XCTFail("Expected invalidLZMAData, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trailingOutURL.path))
+    }
+
+    func testChecksumPinnedInstallSurvivesArchiveFormatChange() async throws {
+        // Generated with xz -6, using the same CRC64 and LZMA2 settings as the dictionary CDN.
+        let payload = Data("Manabi dictionary fixture".utf8)
+        let xz = try XCTUnwrap(Data(base64Encoded:
+            "/Td6WFoAAATm1rRGBMAdGSEBFgAAAAAAAAAAAOnVhjYBABhNYW5hYmkgZGljdGlvbmFyeSBmaXh0dXJlAAAAAMsPcxSE1/iyAAE5GVGQaUoftvN9AQAAAAAEWVo="
+        ))
+        let brotli = try payload.compressed(using: COMPRESSION_BROTLI)
+        let checksum = Insecure.SHA1.hash(data: payload)
+            .map { String(format: "%02x", $0) }.joined()
+        let suite = "DownloadMigrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let metadataStore = UserDefaultsDownloadableMetadataStore(userDefaults: defaults)
+
+        for (initial, replacement, bytes) in [("br", "xz", brotli), ("xz", "br", xz)] {
+            let destination = temporaryDirectoryURL.appendingPathComponent("fixture-\(initial).realm")
+            let remote = temporaryDirectoryURL.appendingPathComponent("remote.\(initial)")
+            try bytes.write(to: remote)
+            let missing = temporaryDirectoryURL.appendingPathComponent("missing.\(replacement)")
+            for url in [remote, missing] {
+                let download = Downloadable(
+                    url: url,
+                    name: "Dictionary fixture",
+                    localDestination: destination,
+                    localDestinationChecksum: checksum,
+                    metadataStore: metadataStore
+                )
+                XCTAssertEqual(download.compressedFileURL.pathExtension, url.pathExtension)
+                let controller = DownloadController()
+                await controller.ensureDownloaded(download: download)
+                let finished = try await download.awaitCompletionOrFailure()
+                XCTAssertTrue(finished, "Failed to process \(url.lastPathComponent)")
+                XCTAssertEqual(try Data(contentsOf: destination), payload)
+                XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
+            }
+        }
     }
 }

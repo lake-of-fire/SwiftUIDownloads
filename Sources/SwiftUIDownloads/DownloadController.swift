@@ -723,8 +723,16 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         return localDestination.lastPathComponent
     }
     
+    var compressionFormat: DownloadCompressionFormat? {
+        DownloadCompressionFormat(pathExtension: url.pathExtension)
+    }
+
+    var isCompressedDownload: Bool {
+        compressionFormat != nil
+    }
+
     public var compressedFileURL: URL {
-        return localDestination.appendingPathExtension("br")
+        return localDestination.appendingPathExtension(compressionFormat?.pathExtension ?? "br")
     }
 
     public var checksumVerificationMarkerURL: URL {
@@ -774,7 +782,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
 
     func hasProcessableLocalArtifact() -> Bool {
         let localDestinationExists = FileManager.default.fileExists(atPath: localDestination.path)
-        let compressedArtifactExists = url.pathExtension == "br"
+        let compressedArtifactExists = isCompressedDownload
             && FileManager.default.fileExists(atPath: compressedFileURL.path)
         if localDestinationChecksum != nil {
             return localDestinationExists || compressedArtifactExists
@@ -1274,7 +1282,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     @DownloadActor
     public func existsLocally() async -> Bool {
         FileManager.default.fileExists(atPath: localDestination.path)
-            || (url.pathExtension == "br" && FileManager.default.fileExists(atPath: compressedFileURL.path))
+            || (isCompressedDownload && FileManager.default.fileExists(atPath: compressedFileURL.path))
     }
 
     /// Validates an installed artifact away from the main actor. Callers that
@@ -1431,7 +1439,10 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     func decompressCandidate(
         at compressedCandidateURL: URL,
         operationID: UUID = UUID()
-    ) throws -> URL {        if FileManager.default.fileExists(atPath: compressedCandidateURL.path) {
+    ) throws -> URL {
+        try Task.checkCancellation()
+        guard let format = compressionFormat else { throw CocoaError(.fileReadUnsupportedScheme) }
+        if FileManager.default.fileExists(atPath: compressedCandidateURL.path) {
             let compressedFileSize: Int
             do {
                 guard let fileSize = try compressedCandidateURL.resourceValues(
@@ -1457,9 +1468,10 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             let temporaryOutputURL = decompressionStagingURL(operationID: operationID)
             try? FileManager.default.removeItem(at: temporaryOutputURL)
             do {
-                try decompressBrotliFile(
+                try DownloadFileDecompressor.decompressFile(
                     at: compressedCandidateURL,
-                    to: temporaryOutputURL
+                    to: temporaryOutputURL,
+                    format: format
                 )
                 try Task.checkCancellation()
                 return temporaryOutputURL
@@ -1472,8 +1484,14 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     }
 }
 
-private func decompressBrotliFile(at sourceURL: URL, to destinationURL: URL) throws {
-    try BrotliFileDecompressor.decompressFile(at: sourceURL, to: destinationURL)
+// Serialize the memory-intensive XZ decodes without blocking waiting tasks.
+// No suspension inside decode, so only one dictionary buffer is live at a time.
+private actor XZDecoder {
+    static let shared = XZDecoder()
+
+    func decode(_ download: Downloadable, at url: URL, operationID: UUID) throws -> URL {
+        try download.decompressCandidate(at: url, operationID: operationID)
+    }
 }
 
 final class DownloadDirectoryURLCache: @unchecked Sendable {
@@ -2875,7 +2893,7 @@ extension DownloadController {
         let localDestinationExists = FileManager.default.fileExists(
             atPath: download.localDestination.path
         )
-        let compressedArtifactExists = download.url.pathExtension == "br"
+        let compressedArtifactExists = download.isCompressedDownload
             && FileManager.default.fileExists(atPath: download.compressedFileURL.path)
 
         if download.localDestinationChecksum != nil {
@@ -3016,8 +3034,9 @@ extension DownloadController {
         }
 
 
-        // Keep transferred bytes out of the installed location until the        // processing owner has checked size/checksum and completed import.
-        let transferDestination = download.url.pathExtension == "br"
+        // Keep transferred bytes out of the installed location until the
+        // processing owner has checked size/checksum and completed import.
+        let transferDestination = download.isCompressedDownload
             ? download.compressedTransferStagingURL(operationID: UUID())
             : download.uncompressedTransferStagingURL(operationID: UUID())
         activeTransferStagingURLs.insert(transferDestination)
@@ -3402,7 +3421,7 @@ extension DownloadController {
                     at: download.localDestination.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
-                let transferDestination = download.url.pathExtension == "br"
+                let transferDestination = download.isCompressedDownload
                     ? download.compressedTransferStagingURL(operationID: UUID())
                     : download.uncompressedTransferStagingURL(operationID: UUID())
                 activeTransferStagingURLs.insert(transferDestination)
@@ -4715,11 +4734,11 @@ extension DownloadController {
             }
         }
         let transferredCompressedFileURL = transferredFileURL.flatMap { url in
-            download.url.pathExtension == "br"
+            download.isCompressedDownload
                 && url != download.localDestination ? url : nil
         }
         let compressedCandidateURL: URL?
-        if download.url.pathExtension == "br" {
+        if download.isCompressedDownload {
             compressedCandidateURL = transferredCompressedFileURL
                 ?? (FileManager.default.fileExists(
                     atPath: download.compressedFileURL.path
@@ -4824,7 +4843,13 @@ extension DownloadController {
             if let compressedCandidateURL {
                 let decompressTask = Task.detached(priority: .utility) {
 
-                    try download.decompressCandidate(                        at: compressedCandidateURL,
+                    if download.compressionFormat == .lzma {
+                        return try await XZDecoder.shared.decode(
+                            download, at: compressedCandidateURL, operationID: processingTaskID
+                        )
+                    }
+                    return try download.decompressCandidate(
+                        at: compressedCandidateURL,
                         operationID: processingTaskID
                     )
                 }
