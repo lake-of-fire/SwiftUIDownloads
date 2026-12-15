@@ -360,4 +360,115 @@ final class BrotliFileDecompressorTests: XCTestCase {
             }
         }
     }
+
+    func testLZMADecompressionConcurrencyGate_serializesConcurrentOperations() async throws {
+        actor Tracker {
+            var active = 0
+            var peak = 0
+            var secondStarted = false
+
+            func enter(isSecond: Bool) {
+                active += 1
+                peak = max(peak, active)
+                if isSecond {
+                    secondStarted = true
+                }
+            }
+
+            func leave() {
+                active -= 1
+            }
+        }
+
+        let gate = LZMADecompressionConcurrencyGate(maxConcurrent: 1)
+        let tracker = Tracker()
+        let firstEntered = AsyncStream<Void>.makeStream()
+        let releaseFirst = AsyncStream<Void>.makeStream()
+
+        let first = Task {
+            try await gate.withPermit {
+                await tracker.enter(isSecond: false)
+                firstEntered.continuation.yield(())
+                firstEntered.continuation.finish()
+                for await _ in releaseFirst.stream { break }
+                await tracker.leave()
+            }
+        }
+        for await _ in firstEntered.stream { break }
+
+        let second = Task {
+            try await gate.withPermit {
+                await tracker.enter(isSecond: true)
+                await tracker.leave()
+            }
+        }
+
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        let secondStartedWhileFirstActive = await tracker.secondStarted
+        XCTAssertFalse(secondStartedWhileFirstActive)
+
+        releaseFirst.continuation.yield(())
+        releaseFirst.continuation.finish()
+
+        try await first.value
+        try await second.value
+
+        let peak = await tracker.peak
+        let secondStartedAfterRelease = await tracker.secondStarted
+        XCTAssertEqual(peak, 1)
+        XCTAssertTrue(secondStartedAfterRelease)
+    }
+
+    func testLZMADecompressionConcurrencyGate_cancelsWaitingTaskWithoutBlocking() async throws {
+        let gate = LZMADecompressionConcurrencyGate(maxConcurrent: 1)
+        let enteredStream = AsyncStream<Void>.makeStream()
+        let releaseStream = AsyncStream<Void>.makeStream()
+
+        let holder = Task {
+            try await gate.withPermit {
+                enteredStream.continuation.yield(())
+                enteredStream.continuation.finish()
+                for await _ in releaseStream.stream { break }
+            }
+        }
+        for await _ in enteredStream.stream { break }
+
+        let waiter = Task {
+            try await gate.withPermit {
+                XCTFail("Cancelled waiter must not acquire permit")
+            }
+        }
+        await Task.yield()
+        waiter.cancel()
+
+        do {
+            try await waiter.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        releaseStream.continuation.yield(())
+        releaseStream.continuation.finish()
+        try await holder.value
+    }
+
+    func testLZMADecompressionConcurrencyGate_releasesPermitWhenOperationThrows() async throws {
+        struct Boom: Error {}
+        let gate = LZMADecompressionConcurrencyGate(maxConcurrent: 1)
+
+        do {
+            try await gate.withPermit {
+                throw Boom()
+            }
+            XCTFail("Expected Boom")
+        } catch is Boom {
+            // Expected
+        }
+
+        let reacquired = try await gate.withPermit { 42 }
+        XCTAssertEqual(reacquired, 42)
+    }
 }

@@ -59,7 +59,10 @@ public struct DownloadStagingPaths: Sendable {
         }
         let ext = destination.pathExtension
         let suffix = ext.isEmpty ? [] : [ext]
-        guard legacy.suffix == suffix || legacy.suffix == suffix + ["br"] else {
+        let isCompressedLegacySuffix = DownloadCompressionFormat.allCases.contains {
+            legacy.suffix == suffix + [$0.pathExtension]
+        }
+        guard legacy.suffix == suffix || isCompressedLegacySuffix else {
             return false
         }
         // Released versions used both the complete filename and its stem.
@@ -140,8 +143,9 @@ public struct DownloadStagingPaths: Sendable {
             let prefix = parts[..<index].joined(separator: ".")
             let suffix = parts.dropFirst(index + 2).map(String.init)
             guard !prefix.isEmpty, suffix.allSatisfy({ !$0.isEmpty }) else { continue }
-            if (marker == "downloading" && (suffix.count <= 1
-                || (suffix.count == 2 && suffix.last == "br")))
+            let hasCompressedLegacyExt = suffix.count == 2
+                && suffix.last.flatMap { DownloadCompressionFormat(pathExtension: $0) } != nil
+            if (marker == "downloading" && (suffix.count <= 1 || hasCompressedLegacyExt))
                 || (marker == "decompressing" && suffix.isEmpty) {
                 return LegacyArtifact(prefix: prefix, marker: String(marker), suffix: suffix)
             }
