@@ -567,9 +567,9 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     private let downloadObservationLock = NSLock()
     private var downloadObservationGeneration = UUID()
     
-    public var id: DownloadOperationKey {
-        DownloadOperationKey(sourceURL: url, destinationURL: localDestination)
-    }
+    // File URL standardization can consult the filesystem. A destination
+    // appearing during delivery must never re-key an element already in a Set.
+    public let id: DownloadOperationKey
 
     public var executionConfigurationSignature: DownloadExecutionConfigurationSignature {
         DownloadExecutionConfigurationSignature(
@@ -696,6 +696,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         self.mirrorURL = mirrorURL
         self.name = name
         self.localDestination = localDestination
+        self.id = DownloadOperationKey(sourceURL: url, destinationURL: localDestination)
         self.localDestinationChecksum = localDestinationChecksum
         self.preservedLocalArtifactDirectories = Set(
             preservedLocalArtifactDirectories.map(\.standardizedFileURL)

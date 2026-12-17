@@ -554,6 +554,22 @@ final class DownloadRemoteLifecycleTests: XCTestCase {
         XCTAssertNil(fileSize)
     }
 
+    func testDownloadableSetMembershipSurvivesDestinationCreation() throws {
+        let manager = FileManager.default
+        let destination = manager.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: false)
+        let download = Downloadable(url: URL(string: "https://identity.test/catalog")!,
+                                    name: "Catalog", localDestination: destination)
+        let key = download.id
+        var retained: Set<Downloadable> = [download]
+        try manager.createDirectory(at: destination, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: destination) }
+        XCTAssertEqual(download.id, key)
+        XCTAssertTrue(retained.contains(download))
+        XCTAssertFalse(retained.insert(download).inserted)
+        XCTAssertEqual(retained.count, 1)
+    }
+
     func testDownloadableIdentityUsesStandardizedSourceAndDestination() {
         let sourceURL = URL(string: "https://identity.test/catalog/../dictionary.zip")!
         let destination = FileManager.default.temporaryDirectory
