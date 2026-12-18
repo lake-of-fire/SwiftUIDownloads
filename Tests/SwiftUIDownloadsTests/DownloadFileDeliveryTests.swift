@@ -405,6 +405,26 @@ final class DownloadFileDeliveryTests: XCTestCase {
         XCTAssertNil(URLResourceDownloadHTTPError(statusCode: 503, url: nil, retryAfterSeconds: .nan).retryAfterSeconds)
         XCTAssertFalse(URLResourceDownloadHTTPError(statusCode: 503, url: nil, retryAfterSeconds: Double.greatestFiniteMagnitude).localizedDescription.isEmpty)
     }
+
+    func testDanglingSymlinkAtDestinationIsReplacedOnDelivery() throws {
+        let root = try fixture()
+        let file = try candidate(in: root, text: "fresh-payload")
+        let destination = root.appendingPathComponent("book.epub")
+        let missingTarget = root.appendingPathComponent("deleted-target.epub")
+        try FileManager.default.createSymbolicLink(at: destination, withDestinationURL: missingTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+
+        let result = try XCTUnwrap(receive(
+            DownloadFileDelivery(),
+            file: file,
+            to: destination,
+            response: try response()
+        ))
+
+        XCTAssertNil(result.error)
+        XCTAssertEqual(result.destinationLocation, destination)
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "fresh-payload")
+    }
 }
 
 private final class ResultRecorder: @unchecked Sendable {

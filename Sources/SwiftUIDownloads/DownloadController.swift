@@ -4153,6 +4153,23 @@ extension DownloadController {
     }
 
     @DownloadActor
+    private func discardTransferredFileURL(_ transferredFileURL: URL?, for download: Downloadable) {
+        guard let transferredFileURL,
+              transferredFileURL != download.localDestination else { return }
+        activeTransferStagingURLs.remove(transferredFileURL)
+        try? FileManager.default.removeItemIfPresent(at: transferredFileURL)
+    }
+
+    @DownloadActor
+    private func clearSilentUpdateFlagIfNeeded(_ download: Downloadable) async {
+        await MainActor.run { [weak self] in
+            guard download.isUpdatingInstalledArtifact else { return }
+            download.isUpdatingInstalledArtifact = false
+            self?.refreshPublishedDownloadState()
+        }
+    }
+
+    @DownloadActor
     private func finishDownloadedFile(
         _ download: Downloadable,
         etag: String? = nil,
@@ -4166,40 +4183,33 @@ extension DownloadController {
     ) async {
         if let expectedDownloadAttemptID,
            downloadAttemptIDs[download.id] != expectedDownloadAttemptID {
-            if let transferredFileURL,
-               transferredFileURL != download.localDestination {
-                activeTransferStagingURLs.remove(transferredFileURL)
-                try? FileManager.default.removeItemIfPresent(
-                    at: transferredFileURL
-                )
-            }
+            discardTransferredFileURL(transferredFileURL, for: download)
             return
         }
         if checksumRecoveryTasks[download.id] != nil,
            !checksumRecoveriesReadyForProcessing.contains(download.id) {
-            if let transferredFileURL,
-               transferredFileURL != download.localDestination {
-                activeTransferStagingURLs.remove(transferredFileURL)
-                try? FileManager.default.removeItemIfPresent(
-                    at: transferredFileURL
-                )
-            }
+            discardTransferredFileURL(transferredFileURL, for: download)
             if isSilentUpdate {
-                await restoreInstalledStateAfterSilentUpdateFailure(download)
+                await clearSilentUpdateFlagIfNeeded(download)
             }
             return
         }
         if let existingTask = processingTasks[download.id]?.task {
             await existingTask.value
-            if let transferredFileURL,
-               transferredFileURL != download.localDestination {
-                activeTransferStagingURLs.remove(transferredFileURL)
-                try? FileManager.default.removeItemIfPresent(
-                    at: transferredFileURL
-                )
+            discardTransferredFileURL(transferredFileURL, for: download)
+            if let expectedDownloadAttemptID,
+               downloadAttemptIDs[download.id] != expectedDownloadAttemptID {
+                return
             }
             if isSilentUpdate {
-                await restoreInstalledStateAfterSilentUpdateFailure(download)
+                let installedStillValid = await MainActor.run {
+                    download.isFinishedProcessing && !download.isFailed
+                }
+                if installedStillValid {
+                    await restoreInstalledStateAfterSilentUpdateFailure(download)
+                } else {
+                    await clearSilentUpdateFlagIfNeeded(download)
+                }
             }
             return
         }
@@ -4350,7 +4360,11 @@ extension DownloadController {
             task: task,
             completion: completion
         )
-        await task.value
+        await withTaskCancellationHandler(operation: {
+            await task.value
+        }, onCancel: {
+            task.cancel()
+        })
     }
 
     @DownloadActor

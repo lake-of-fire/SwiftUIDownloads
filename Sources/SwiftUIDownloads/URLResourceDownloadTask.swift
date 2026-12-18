@@ -33,10 +33,19 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
     private let destination: URL
     let downloadTask: URLSessionDownloadTask
     private let delivery = DownloadFileDelivery()
+    private enum SubjectEvent {
+        case progress(URLResourceDownloadTaskProgress)
+        case terminal(DownloadFileDelivery.TerminalResult)
+    }
+
     private let resumeLock = NSLock()
     private let delegateLock = NSLock()
+    private let subjectLock = NSLock()
     private var didResume = false
     private var nativeDelegate: DownloadTaskDelegate?
+    private var pendingSubjectEvents: [SubjectEvent] = []
+    private var isDrainingSubject = false
+    private var didEnqueueTerminal = false
 
     // A deterministic seam for cancellation while activation is in progress.
     var didInstallDelegate: (() -> Void)?
@@ -74,7 +83,7 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
         didResume = true
         resumeLock.unlock()
 
-        subject.send(.waitingForResponse)
+        enqueueSubjectEvent(.progress(.waitingForResponse))
         if publishCancellationIfNeeded() { return }
 
         let nativeDelegate = DownloadTaskDelegate(owner: self)
@@ -117,15 +126,51 @@ public class URLResourceDownloadTask: NSObject, URLResourceDownloadTaskProtocol,
         delegate?.releaseOwner()
         // The result and response metadata are committed before calling any
         // subscriber. Never invoke publishers while holding the delivery lock.
-        subject.send(.completed(
-            destinationLocation: terminal.destinationLocation,
-            etag: terminal.etag,
-            error: terminal.error
-        ))
-        if let error = terminal.error {
-            subject.send(completion: .failure(error))
-        } else {
-            subject.send(completion: .finished)
+        enqueueSubjectEvent(.terminal(terminal))
+    }
+
+    private func enqueueSubjectEvent(_ event: SubjectEvent) {
+        subjectLock.lock()
+        if didEnqueueTerminal {
+            subjectLock.unlock()
+            return
+        }
+        if case .terminal = event {
+            didEnqueueTerminal = true
+        }
+        pendingSubjectEvents.append(event)
+        if isDrainingSubject {
+            subjectLock.unlock()
+            return
+        }
+        isDrainingSubject = true
+        subjectLock.unlock()
+
+        while true {
+            subjectLock.lock()
+            guard !pendingSubjectEvents.isEmpty else {
+                isDrainingSubject = false
+                subjectLock.unlock()
+                return
+            }
+            let next = pendingSubjectEvents.removeFirst()
+            subjectLock.unlock()
+
+            switch next {
+            case .progress(let value):
+                subject.send(value)
+            case .terminal(let terminal):
+                subject.send(.completed(
+                    destinationLocation: terminal.destinationLocation,
+                    etag: terminal.etag,
+                    error: terminal.error
+                ))
+                if let error = terminal.error {
+                    subject.send(completion: .failure(error))
+                } else {
+                    subject.send(completion: .finished)
+                }
+            }
         }
     }
 }
@@ -197,10 +242,10 @@ extension URLResourceDownloadTask: URLSessionDownloadDelegate {
     ) {
         guard session == self.session, downloadTask == self.downloadTask else { return }
         guard delivery.terminalResult == nil else { return }
-        subject.send(.downloading(progress: downloadTransferProgress(
+        enqueueSubjectEvent(.progress(.downloading(progress: downloadTransferProgress(
             expectedByteCount: downloadTask.countOfBytesExpectedToReceive,
             receivedByteCount: downloadTask.countOfBytesReceived
-        )))
+        ))))
     }
 }
 

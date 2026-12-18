@@ -103,4 +103,87 @@ final class URLResourceDownloadTaskTerminalTests: XCTestCase {
             "A failed replacement must preserve the previously installed file"
         )
     }
+
+    func testConcurrentProgressCallbacksNeverEmitAfterTerminalCompletion() throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-download-concurrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let destination = tempDirectory.appendingPathComponent("payload.bin")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImmediatePayloadURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        for iteration in 0..<25 {
+            let url = URL(string: "https://swiftui-downloads-terminal.test/payload-\(iteration)")!
+            let task = URLResourceDownloadTask(
+                session: session,
+                url: url,
+                destination: destination,
+                operationKey: DownloadOperationKey(sourceURL: url, destinationURL: destination)
+            )
+            let stateLock = NSLock()
+            var sawCompleted = false
+            var sawProgressAfterCompleted = false
+            var concurrentSubscriberEntries = 0
+            var activeSubscriberDepth = 0
+            var completionCount = 0
+            let done = expectation(description: "completion-\(iteration)")
+
+            let cancellable = task.publisher.sink(
+                receiveCompletion: { _ in
+                    stateLock.lock()
+                    activeSubscriberDepth += 1
+                    if activeSubscriberDepth > 1 { concurrentSubscriberEntries += 1 }
+                    completionCount += 1
+                    activeSubscriberDepth -= 1
+                    stateLock.unlock()
+                    done.fulfill()
+                },
+                receiveValue: { value in
+                    stateLock.lock()
+                    activeSubscriberDepth += 1
+                    if activeSubscriberDepth > 1 { concurrentSubscriberEntries += 1 }
+                    switch value {
+                    case .completed:
+                        sawCompleted = true
+                    case .downloading, .waitingForResponse, .uninitiated:
+                        if sawCompleted { sawProgressAfterCompleted = true }
+                    }
+                    activeSubscriberDepth -= 1
+                    stateLock.unlock()
+                }
+            )
+
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for step in 0..<20 {
+                    task.urlSession(
+                        session,
+                        downloadTask: task.downloadTask,
+                        didWriteData: 10,
+                        totalBytesWritten: Int64((step + 1) * 10),
+                        totalBytesExpectedToWrite: 200
+                    )
+                }
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                task.cancel()
+                group.leave()
+            }
+            task.resume()
+            wait(for: [done], timeout: 3)
+            XCTAssertEqual(group.wait(timeout: .now() + 3), .success)
+            withExtendedLifetime(cancellable) {}
+
+            XCTAssertEqual(completionCount, 1)
+            XCTAssertEqual(concurrentSubscriberEntries, 0)
+            XCTAssertFalse(sawProgressAfterCompleted)
+        }
+    }
 }
