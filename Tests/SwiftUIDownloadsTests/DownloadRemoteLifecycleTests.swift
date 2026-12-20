@@ -1,5 +1,10 @@
+import CryptoKit
 import XCTest
 @testable import SwiftUIDownloads
+
+private func sha1Hex(_ data: Data) -> String {
+    Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
 
 private final class UnavailableHEADURLProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -459,6 +464,485 @@ private struct ValidatorMetadataStore: DownloadableMetadataStore {
 }
 
 final class DownloadRemoteLifecycleTests: XCTestCase {
+
+#if DEBUG
+    func testChecksumPinnedVerifiedDownloadSkipsSpuriousHEADRedownloadWhenETagMissing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-pinned-head-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "pinned-head-skip-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("pinned-jmdict-v15-bytes".utf8)
+        let destination = root.appendingPathComponent("jmdict-v15.realm")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://swiftui-downloads-pinned.test/jmdict-v15.realm"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+        let download = Downloadable(
+            url: source,
+            name: "Pinned JMDict",
+            localDestination: destination,
+            localDestinationChecksum: sha1Hex(payload),
+            metadataStore: store
+        )
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ETagOnlyHEADURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let attemptExecutor = SuccessfulRemoteAttemptExecutor(etag: "remote-b", payload: Data("unexpected".utf8))
+        let controller = DownloadController(
+            session: session,
+            attemptExecutor: { download, session in
+                try await attemptExecutor.execute(download: download, session: session)
+            }
+        )
+
+        await controller.ensureDownloaded(download: download)
+
+        let attemptCount = await attemptExecutor.count()
+        XCTAssertEqual(attemptCount, 0, "Verified SHA-1-pinned download must not redownload over missing ETag")
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
+    }
+
+    func testChecksumPinnedDeleteAfterImportSkipsRedundantRemoteHEADCheck() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-pinned-delete-after-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "pinned-delete-after-import-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let requests = HEADRequestCounter()
+        ModifiedHEADURLProtocol.didStart = { requests.recordRequest() }
+        defer { ModifiedHEADURLProtocol.didStart = nil }
+
+        let payload = Data("pinned-importable-source".utf8)
+        let destination = root.appendingPathComponent("pinned-import.bin")
+        let source = try XCTUnwrap(URL(string: "https://pinned-delete-after-import.test/pinned-import.bin"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+        let download = ImportableDownloadable(
+            url: source,
+            name: "Pinned DeleteAfterImport",
+            localDestination: destination,
+            localDestinationChecksum: sha1Hex(payload),
+            deleteAfterImport: true,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModifiedHEADURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let attemptExecutor = SuccessfulRemoteAttemptExecutor(etag: "remote-new", payload: payload)
+        let controller = DownloadController(
+            session: session,
+            attemptExecutor: { download, session in
+                try await attemptExecutor.execute(download: download, session: session)
+            }
+        )
+
+        await controller.ensureDownloaded(download: download)
+
+        XCTAssertEqual(requests.requestCount, 0, "Already-imported checksum-pinned deleteAfterImport artifact must skip remote HEAD check")
+        let attemptCount = await attemptExecutor.count()
+        XCTAssertEqual(attemptCount, 0)
+        let state = await MainActor.run { (download.isFinishedProcessing, download.isFailed) }
+        XCTAssertTrue(state.0)
+        XCTAssertFalse(state.1)
+    }
+
+    func testRapidBackgroundToForegroundLifecycleTransitionsDoNotLeaveChecksPaused() async throws {
+        let requests = HEADRequestCounter()
+        ModifiedHEADURLProtocol.didStart = { requests.recordRequest() }
+        defer { ModifiedHEADURLProtocol.didStart = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModifiedHEADURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+        let download = Downloadable(
+            url: URL(string: "https://rapid-lifecycle.test/payload.bin")!,
+            name: "Rapid Lifecycle",
+            localDestination: FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathComponent("payload.bin")
+        )
+
+        // Rapid synchronous background -> foreground -> foreground burst before @DownloadActor runs.
+        controller.enqueueAppLifecycleTransition(.background)
+        controller.enqueueAppLifecycleTransition(.foreground)
+        let burstDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await burstDrain.value
+
+        let pausedAfterBurst = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterBurst, "Rapid background -> foreground burst must not leave remote modification checks paused")
+        let burstCheck = await controller.checkRemoteModification(for: download)
+        guard case .available = burstCheck else {
+            return XCTFail("Remote modification check must remain available after rapid background -> foreground burst")
+        }
+        XCTAssertEqual(requests.requestCount, 1)
+
+        // Foreground transition arriving while an active background drain is still unwinding.
+        let captured = expectation(description: "background drain captured work")
+        let gate = BackgroundHEADDrainGate()
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = {
+                captured.fulfill()
+                await gate.wait()
+            }
+        }.value
+
+        controller.enqueueAppLifecycleTransition(.background)
+        await fulfillment(of: [captured], timeout: 3)
+
+        controller.enqueueAppLifecycleTransition(.foreground)
+        let overlappingDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await gate.release()
+        await overlappingDrain.value
+
+        let pausedAfterOverlap = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterOverlap, "Foreground arriving during background drain must clear remoteModificationChecksPaused")
+        let overlapCheck = await controller.checkRemoteModification(for: download)
+        guard case .available = overlapCheck else {
+            return XCTFail("Remote modification check must work after overlapping background -> foreground transition")
+        }
+        XCTAssertEqual(requests.requestCount, 2)
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = nil
+        }.value
+
+        // Direct background cancellation must not allow a subsequent foreground enqueue to be deduped while paused.
+        await controller.cancelLongRunningWorkForBackgrounding()
+        let pausedAfterDirect = await controller.isPausedForBackgrounding
+        XCTAssertTrue(pausedAfterDirect)
+        let recoveryDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await recoveryDrain.value
+        let pausedAfterRecovery = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterRecovery)
+    }
+
+    func testBackgroundIntentFencesNewAdmissionsWhileForegroundRecoveryUnwinds() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-bg-fence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let requests = HEADRequestCounter()
+        ModifiedHEADURLProtocol.didStart = { requests.recordRequest() }
+        defer { ModifiedHEADURLProtocol.didStart = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModifiedHEADURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+
+        let firstEntered = expectation(description: "first foreground recovery entered isImported")
+        let firstGate = BackgroundHEADDrainGate()
+        let firstDownload = ImportableDownloadable(
+            url: URL(string: "https://bg-fence.test/import-1.bin")!,
+            name: "Foreground Recovery Blocking Import 1",
+            localDestination: root.appendingPathComponent("import-1.bin"),
+            deleteAfterImport: true,
+            isImported: {
+                firstEntered.fulfill()
+                await firstGate.wait()
+                return true
+            },
+            importHandler: { _, _ in }
+        )
+        let probeDownload = Downloadable(
+            url: URL(string: "https://bg-fence.test/probe.bin")!,
+            name: "Background Probe",
+            localDestination: root.appendingPathComponent("probe.bin")
+        )
+
+        await MainActor.run {
+            firstDownload.isFailed = true
+            controller.assuredDownloads.insert(firstDownload)
+        }
+        await controller.cancelLongRunningWorkForBackgrounding()
+
+        _ = controller.enqueueAppLifecycleTransition(.foreground)
+        await fulfillment(of: [firstEntered], timeout: 3)
+
+        // Enqueue background while foreground recovery is still suspended in isImported.
+        let backgroundDrain = controller.enqueueAppLifecycleTransition(.background)
+        let pausedWhileUnwinding = await controller.isPausedForBackgrounding
+        XCTAssertTrue(pausedWhileUnwinding, "Background intent must fence admissions immediately before foreground recovery finishes unwinding")
+        let fencedCheck = await controller.checkRemoteModification(for: probeDownload)
+        guard case .unavailable = fencedCheck else {
+            await firstGate.release()
+            await backgroundDrain.value
+            return XCTFail("Remote modification check must be fenced while background intent is pending")
+        }
+        XCTAssertEqual(requests.requestCount, 0)
+
+        await firstGate.release()
+        await backgroundDrain.value
+        let pausedAfterDrain = await controller.isPausedForBackgrounding
+        XCTAssertTrue(pausedAfterDrain)
+
+        // Direct background cancellation racing an in-flight enqueued foreground drain must not
+        // allow the unwinding foreground drain to overwrite lastExecutedIntent to .foreground.
+        let secondEntered = expectation(description: "second foreground recovery entered isImported")
+        let secondGate = BackgroundHEADDrainGate()
+        let secondDownload = ImportableDownloadable(
+            url: URL(string: "https://bg-fence.test/import-2.bin")!,
+            name: "Foreground Recovery Blocking Import 2",
+            localDestination: root.appendingPathComponent("import-2.bin"),
+            deleteAfterImport: true,
+            isImported: {
+                secondEntered.fulfill()
+                await secondGate.wait()
+                return true
+            },
+            importHandler: { _, _ in }
+        )
+        await MainActor.run {
+            controller.assuredDownloads = [secondDownload]
+            secondDownload.isFailed = true
+        }
+
+        let racedForegroundDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await fulfillment(of: [secondEntered], timeout: 3)
+
+        await controller.cancelLongRunningWorkForBackgrounding()
+        await secondGate.release()
+        await racedForegroundDrain.value
+
+        let pausedAfterRace = await controller.isPausedForBackgrounding
+        XCTAssertTrue(pausedAfterRace, "Direct background cancellation must remain paused after in-flight foreground drain unwinds")
+
+        await MainActor.run {
+            controller.assuredDownloads.removeAll()
+        }
+        let nextForegroundDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await nextForegroundDrain.value
+        let pausedAfterNextForeground = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterNextForeground, "Subsequent foreground transition must not be deduped after direct background cancellation")
+    }
+
+    func testFollowUpForegroundNotificationWhileRecoverySuspendedDoesNotDoubleRunRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-fg-dedupe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+
+        let firstEntered = expectation(description: "foreground recovery entered isImported")
+        let gate = BackgroundHEADDrainGate()
+        let isImportedCalls = HEADRequestCounter()
+        let download = ImportableDownloadable(
+            url: URL(string: "https://fg-dedupe.test/item.bin")!,
+            name: "FG Dedupe Importable",
+            localDestination: root.appendingPathComponent("item.bin"),
+            deleteAfterImport: true,
+            isImported: {
+                isImportedCalls.recordRequest()
+                if isImportedCalls.requestCount == 1 {
+                    firstEntered.fulfill()
+                    await gate.wait()
+                }
+                return true
+            },
+            importHandler: { _, _ in }
+        )
+        await MainActor.run {
+            download.isFinishedProcessing = true
+            controller.assuredDownloads.insert(download)
+        }
+
+        await controller.cancelLongRunningWorkForBackgrounding()
+        // Simulate willEnterForeground starting recovery, then didBecomeActive arriving mid-recovery.
+        let willEnterForegroundDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await fulfillment(of: [firstEntered], timeout: 3)
+
+        let didBecomeActiveDrain = controller.enqueueAppLifecycleTransition(.foreground)
+        await gate.release()
+        await willEnterForegroundDrain.value
+        await didBecomeActiveDrain.value
+
+        XCTAssertEqual(
+            isImportedCalls.requestCount,
+            1,
+            "didBecomeActive arriving during in-flight willEnterForeground recovery must coalesce instead of running recovery twice"
+        )
+        let pausedAfter = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfter)
+    }
+
+    func testDeleteAfterImportAlreadyImportedRecoversCleanlyWithoutRedownloadOrStuckUnprocessedState() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-delete-after-import-recovery-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UnavailableHEADURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let attemptExecutor = SuccessfulRemoteAttemptExecutor(etag: "remote-1", payload: Data("unexpected".utf8))
+        let controller = DownloadController(
+            session: session,
+            attemptExecutor: { download, session in
+                try await attemptExecutor.execute(download: download, session: session)
+            }
+        )
+        let download = ImportableDownloadable(
+            url: URL(string: "https://delete-after-import-recovery.test/data.bin")!,
+            name: "DeleteAfterImport Recovery",
+            localDestination: root.appendingPathComponent("data.bin"),
+            deleteAfterImport: true,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+
+        // Scenario 1: Previously assured but never marked processed (e.g. background pause before markDownloadAsProcessed).
+        await MainActor.run {
+            controller.assuredDownloads.insert(download)
+            download.isFinishedProcessing = false
+            download.isFailed = false
+        }
+        await controller.ensureDownloaded(download: download)
+        let afterEnsure = await MainActor.run {
+            (download.isFinishedProcessing, download.isFailed, controller.finishedDownloads.contains(download))
+        }
+        XCTAssertTrue(afterEnsure.0, "Subsequent ensureDownloaded must mark unprocessed deleteAfterImport item as processed")
+        XCTAssertFalse(afterEnsure.1)
+        XCTAssertTrue(afterEnsure.2)
+
+        // Scenario 2: Failed already-imported deleteAfterImport item recovers on foregrounding without redownload.
+        await MainActor.run {
+            download.isFailed = true
+            download.isFinishedProcessing = false
+            controller.failedDownloads.insert(download)
+            controller.finishedDownloads.remove(download)
+        }
+        await controller.resumeRecoverableDownloadsAfterForegrounding()
+        let afterForeground = await MainActor.run {
+            (download.isFinishedProcessing, download.isFailed, controller.finishedDownloads.contains(download))
+        }
+        XCTAssertTrue(afterForeground.0, "Foreground recovery must mark already-imported deleteAfterImport item as processed")
+        XCTAssertFalse(afterForeground.1)
+        XCTAssertTrue(afterForeground.2)
+        let attemptCount = await attemptExecutor.count()
+        XCTAssertEqual(attemptCount, 0, "Already-imported deleteAfterImport item must not redownload")
+    }
+
+    func testRapidBackgroundForegroundSequenceAfterCancelledRecoveryDoesNotDropNextForeground() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-bg-fg-bg-fg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+
+        // Gen 1 (bg) -> Gen 2 (fg): establish a normally completed foreground intent.
+        await controller.cancelLongRunningWorkForBackgrounding()
+        await controller.enqueueAppLifecycleTransition(.foreground).value
+        let pausedAfterGen2 = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterGen2)
+
+        let gen4Entered = expectation(description: "gen 4 foreground recovery entered isImported")
+        let gen4Gate = BackgroundHEADDrainGate()
+        let isImportedCalls = HEADRequestCounter()
+        let download = ImportableDownloadable(
+            url: URL(string: "https://rapid-bg-fg-bg-fg.test/item.bin")!,
+            name: "Rapid BG-FG-BG-FG Importable",
+            localDestination: root.appendingPathComponent("item.bin"),
+            deleteAfterImport: true,
+            isImported: {
+                isImportedCalls.recordRequest()
+                if isImportedCalls.requestCount == 1 {
+                    gen4Entered.fulfill()
+                    await gen4Gate.wait()
+                }
+                return true
+            },
+            importHandler: { _, _ in }
+        )
+        await MainActor.run {
+            download.isFailed = true
+            download.isFinishedProcessing = false
+            controller.assuredDownloads.insert(download)
+        }
+
+        // Gen 3 (bg) held while Gen 4 (fg) arrives: Gen 3 unwinds with latestGeneration != 3.
+        let gen3Captured = expectation(description: "gen 3 background drain captured work")
+        let gen3Gate = BackgroundHEADDrainGate()
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = {
+                gen3Captured.fulfill()
+                await gen3Gate.wait()
+            }
+        }.value
+
+        controller.enqueueAppLifecycleTransition(.background)
+        await fulfillment(of: [gen3Captured], timeout: 3)
+
+        // Clear the hook before releasing Gen 3 so any subsequent background drain is not held.
+        await Task { @DownloadActor in
+            controller.backgroundDrainDidCaptureWork = nil
+        }.value
+        controller.enqueueAppLifecycleTransition(.foreground)
+        await gen3Gate.release()
+
+        // Wait until Gen 4 is suspended mid-recovery inside isImported.
+        await fulfillment(of: [gen4Entered], timeout: 3)
+
+        // Synchronously enqueue Gen 5 (bg, cancels Gen 4) followed immediately by Gen 6 (fg).
+        controller.enqueueAppLifecycleTransition(.background)
+        let gen6Drain = controller.enqueueAppLifecycleTransition(.foreground)
+
+        await gen4Gate.release()
+        await gen6Drain.value
+
+        XCTAssertEqual(
+            isImportedCalls.requestCount,
+            2,
+            "Gen 6 foreground recovery must still execute after Gen 4 is cancelled mid-recovery"
+        )
+        let recoveredState = await MainActor.run {
+            (download.isFinishedProcessing, download.isFailed, controller.finishedDownloads.contains(download))
+        }
+        XCTAssertTrue(recoveredState.0)
+        XCTAssertFalse(recoveredState.1)
+        XCTAssertTrue(recoveredState.2)
+        let pausedAfterGen6 = await controller.isPausedForBackgrounding
+        XCTAssertFalse(pausedAfterGen6)
+
+        // Duplicate follow-up foreground with no intervening background must still coalesce.
+        await controller.enqueueAppLifecycleTransition(.foreground).value
+        XCTAssertEqual(
+            isImportedCalls.requestCount,
+            2,
+            "Duplicate foreground after completed recovery with no intervening background must still coalesce"
+        )
+    }
+#endif
 
     func testRemoteFileSizeLeavesUnknownContentLengthUnset() async throws {
         let configuration = URLSessionConfiguration.ephemeral

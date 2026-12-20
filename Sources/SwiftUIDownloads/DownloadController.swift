@@ -77,10 +77,12 @@ private func sha1Checksum(for fileURL: URL) throws -> String {
     let readObserver = DownloadController.checksumReadObserver
     var isFirstRead = true
     var hasher = Insecure.SHA1()
-    while autoreleasepool(invoking: {
+    while try autoreleasepool(invoking: {
         guard !Task.isCancelled else { return false }
-        let data = fileHandle.readData(ofLength: 64 * 1024)
-        guard !data.isEmpty else { return false }
+        guard let data = try fileHandle.read(upToCount: 64 * 1024),
+              !data.isEmpty else {
+            return false
+        }
         hasher.update(data: data)
         if isFirstRead {
             isFirstRead = false
@@ -98,10 +100,9 @@ private func sha256Checksum(for fileURL: URL) throws -> String {
     defer { try? fileHandle.close() }
 
     var hasher = SHA256()
-    while autoreleasepool(invoking: {
+    while try autoreleasepool(invoking: {
         guard !Task.isCancelled else { return false }
-        let data = fileHandle.readData(ofLength: 64 * 1024)
-        guard !data.isEmpty else { return false }
+        guard let data = try fileHandle.read(upToCount: 64 * 1024), !data.isEmpty else { return false }
         hasher.update(data: data)
         return true
     }) {}
@@ -1711,8 +1712,30 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     private var remoteModificationTasks = [UUID: (
         key: DownloadOperationKey, task: Task<RemoteModificationCheckResult, Never>
     )]()
+    enum AppLifecycleIntent: Equatable, Sendable {
+        case foreground
+        case background
+    }
+
+    private struct LifecycleTransitionState {
+        var latestGeneration: UInt64 = 0
+        var latestIntent: AppLifecycleIntent = .foreground
+        var latestBackgroundGeneration: UInt64 = 0
+        var lastExecutedGeneration: UInt64 = 0
+        var lastExecutedIntent: AppLifecycleIntent?
+        var drainTask: Task<Void, Never>?
+        var activeForegroundResumeTask: Task<Void, Never>?
+    }
+
     private var remoteModificationChecksPaused = false
     private var remoteModificationGeneration: UInt64 = 0
+    private let lifecycleTransitionLock = NSLock()
+    private var lifecycleTransitionState = LifecycleTransitionState()
+
+    @DownloadActor
+    public var isPausedForBackgrounding: Bool {
+        remoteModificationChecksPaused || currentLifecycleIntent() == .background
+    }
 #if DEBUG
     /// Lets lifecycle tests hold a real drain after its owner snapshot.
     @DownloadActor var backgroundDrainDidCaptureWork: (@Sendable () async -> Void)?
@@ -1820,10 +1843,7 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
         NotificationCenter.default
             .publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
-                guard let self else { return }
-                Task { @DownloadActor [weak self] in
-                    await self?.cancelLongRunningWorkForBackgrounding()
-                }
+                self?.enqueueAppLifecycleTransition(.background)
             }
             .store(in: &cancellables)
 
@@ -1831,13 +1851,203 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
             .publisher(for: UIApplication.willEnterForegroundNotification)
             .merge(with: NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification))
             .sink { [weak self] _ in
-                guard let self else { return }
-                Task { @DownloadActor [weak self] in
-                    await self?.resumeRecoverableDownloadsAfterForegrounding()
-                }
+                self?.enqueueAppLifecycleTransition(.foreground)
             }
             .store(in: &cancellables)
 #endif
+    }
+
+    @discardableResult
+    func enqueueAppLifecycleTransition(
+        _ intent: AppLifecycleIntent
+    ) -> Task<Void, Never> {
+        lifecycleTransitionLock.lock()
+        lifecycleTransitionState.latestGeneration &+= 1
+        let enqueuedGeneration = lifecycleTransitionState.latestGeneration
+        lifecycleTransitionState.latestIntent = intent
+        if intent == .background {
+            lifecycleTransitionState.latestBackgroundGeneration = enqueuedGeneration
+        }
+        let foregroundTaskToCancel = intent == .background
+            ? lifecycleTransitionState.activeForegroundResumeTask
+            : nil
+        let drainTask: Task<Void, Never>
+        if let existingDrainTask = lifecycleTransitionState.drainTask {
+            drainTask = existingDrainTask
+        } else {
+            let newDrainTask = Task<Void, Never> { @DownloadActor [weak self] in
+                guard let self else { return }
+                await self.drainAppLifecycleTransitions()
+            }
+            lifecycleTransitionState.drainTask = newDrainTask
+            drainTask = newDrainTask
+        }
+        lifecycleTransitionLock.unlock()
+
+        if let foregroundTaskToCancel {
+            foregroundTaskToCancel.cancel()
+            // Cancel other in-flight downloads, processors, and HEAD checks immediately
+            // on @DownloadActor rather than head-of-line blocking behind foreground recovery.
+            Task<Void, Never> { @DownloadActor [weak self] in
+                self?.cancelInFlightWorkImmediatelyForBackgroundIntent()
+            }
+        }
+        return drainTask
+    }
+
+    private func currentLifecycleIntent() -> AppLifecycleIntent {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        return lifecycleTransitionState.latestIntent
+    }
+
+    private func currentLifecycleState() -> (generation: UInt64, intent: AppLifecycleIntent) {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        return (lifecycleTransitionState.latestGeneration, lifecycleTransitionState.latestIntent)
+    }
+
+    @DownloadActor
+    private func takeNextLifecycleTransition() -> (generation: UInt64, intent: AppLifecycleIntent)? {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        let state = lifecycleTransitionState
+        if state.lastExecutedGeneration == state.latestGeneration {
+            lifecycleTransitionState.drainTask = nil
+            return nil
+        }
+        let generation = state.latestGeneration
+        let intent = state.latestIntent
+        if intent == .foreground,
+           state.lastExecutedIntent == .foreground,
+           !remoteModificationChecksPaused,
+           state.latestBackgroundGeneration <= state.lastExecutedGeneration {
+            lifecycleTransitionState.lastExecutedGeneration = generation
+            lifecycleTransitionState.drainTask = nil
+            return nil
+        }
+        lifecycleTransitionState.lastExecutedGeneration = generation
+        lifecycleTransitionState.lastExecutedIntent = nil
+        return (generation, intent)
+    }
+
+    private func registerActiveForegroundResumeTask(
+        _ task: Task<Void, Never>
+    ) -> Bool {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        lifecycleTransitionState.activeForegroundResumeTask = task
+        return lifecycleTransitionState.latestIntent == .background
+    }
+
+    private func clearActiveForegroundResumeTask() {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        lifecycleTransitionState.activeForegroundResumeTask = nil
+    }
+
+    private func beginDirectLifecycleIntent(
+        _ intent: AppLifecycleIntent
+    ) -> (generation: UInt64, foregroundTaskToCancel: Task<Void, Never>?) {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        lifecycleTransitionState.latestGeneration &+= 1
+        let generation = lifecycleTransitionState.latestGeneration
+        lifecycleTransitionState.latestIntent = intent
+        if intent == .background {
+            lifecycleTransitionState.latestBackgroundGeneration = generation
+        }
+        lifecycleTransitionState.lastExecutedGeneration = generation
+        lifecycleTransitionState.lastExecutedIntent = nil
+        let foregroundTaskToCancel = intent == .background
+            ? lifecycleTransitionState.activeForegroundResumeTask
+            : nil
+        return (generation, foregroundTaskToCancel)
+    }
+
+    private func recordCompletedLifecycleIntent(
+        _ intent: AppLifecycleIntent?,
+        forGeneration generation: UInt64
+    ) {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        guard lifecycleTransitionState.latestGeneration == generation else {
+            return
+        }
+        lifecycleTransitionState.lastExecutedIntent = intent
+    }
+
+    private func recordCompletedForegroundLifecycleIntent(
+        completedNormally: Bool,
+        forGeneration generation: UInt64
+    ) {
+        lifecycleTransitionLock.lock()
+        defer { lifecycleTransitionLock.unlock() }
+        if completedNormally,
+           lifecycleTransitionState.latestIntent == .foreground,
+           lifecycleTransitionState.latestBackgroundGeneration < generation {
+            // Coalesce follow-up foreground notifications (e.g. willEnterForeground followed
+            // immediately by didBecomeActive) that arrived while this recovery was running
+            // without any intervening background transition.
+            lifecycleTransitionState.lastExecutedIntent = .foreground
+            lifecycleTransitionState.lastExecutedGeneration = lifecycleTransitionState.latestGeneration
+        } else if !completedNormally
+                    || lifecycleTransitionState.latestBackgroundGeneration >= generation
+                    || lifecycleTransitionState.latestGeneration == generation {
+            lifecycleTransitionState.lastExecutedIntent = nil
+        }
+    }
+
+    @DownloadActor
+    private func cancelInFlightWorkImmediatelyForBackgroundIntent() {
+        guard currentLifecycleIntent() == .background else { return }
+        _ = captureAndCancelBackgroundWork()
+    }
+
+    @DownloadActor
+    private func captureAndCancelBackgroundWork() -> (
+        work: [ProcessingTaskRecord], remoteChecks: [Task<RemoteModificationCheckResult, Never>]
+    ) {
+        remoteModificationChecksPaused = true
+        remoteModificationGeneration &+= 1
+        let work = Array(downloadTasks.values) + Array(processingTasks.values)
+            + Array(checksumRecoveryTasks.values)
+        let remoteChecks = remoteModificationTasks.values.map(\.task)
+        work.forEach { $0.task.cancel() }
+        remoteChecks.forEach { $0.cancel() }
+        return (work, remoteChecks)
+    }
+
+    @DownloadActor
+    private func drainAppLifecycleTransitions() async {
+        while let next = takeNextLifecycleTransition() {
+            switch next.intent {
+            case .background:
+                let completedNormally = await performBackgroundCancellation(
+                    lifecycleGeneration: next.generation
+                ) && currentLifecycleState() == (next.generation, .background)
+                recordCompletedLifecycleIntent(
+                    completedNormally ? .background : nil,
+                    forGeneration: next.generation
+                )
+            case .foreground:
+                let resumeTask = Task<Void, Never> { @DownloadActor [weak self] in
+                    guard let self else { return }
+                    await self.performForegroundRecovery(
+                        lifecycleGeneration: next.generation
+                    )
+                }
+                if registerActiveForegroundResumeTask(resumeTask) {
+                    resumeTask.cancel()
+                }
+                await resumeTask.value
+                clearActiveForegroundResumeTask()
+                recordCompletedForegroundLifecycleIntent(
+                    completedNormally: !resumeTask.isCancelled,
+                    forGeneration: next.generation
+                )
+            }
+        }
     }
 }
 
@@ -1964,6 +2174,7 @@ public extension DownloadController {
     @DownloadActor
     func ensureDownloaded(_ downloads: Set<Downloadable>, deletingOrphansIn: [DownloadDirectory] = []) async {
         for download in downloads {
+            guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             await ensureDownloaded(download: download, deletingOrphansIn: deletingOrphansIn, excludingFromDeletion: downloads)
         }
     }
@@ -1975,11 +2186,13 @@ public extension DownloadController {
     ) async {
         let downloadSet = Set(downloads)
         for download in downloads {
+            guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             await ensureDownloaded(
                 download: download,
                 deletingOrphansIn: deletingOrphansIn,
                 excludingFromDeletion: downloadSet
             )
+            guard !Task.isCancelled, !isPausedForBackgrounding else { break }
             if download is ImportableDownloadable {
                 _ = try? await download.awaitCompletionOrFailure()
             }
@@ -2392,9 +2605,9 @@ extension DownloadController {
         excludingFromDeletion: Set<Downloadable>,
         shouldCheckForUpdates: Bool
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
         await download.waitForDownloadMetadata()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
         switch await admit(download) {
         case .owner:
             break
@@ -2412,7 +2625,7 @@ extension DownloadController {
             return
         }
         if await joinCurrentWorkIfNeeded(for: download.id) { return }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
         if assuredDownloads.contains(download) && !failedDownloads.contains(download) {
             let importable = download as? ImportableDownloadable
             let importIsComplete = await importable?.isImported() ?? true
@@ -2420,10 +2633,8 @@ extension DownloadController {
                 && importable?.deleteAfterImport == true
             // A prior assurance is not proof that installed bytes or derived
             // import state survived. Both must be ready for this fast path.
-            if (download.isFinishedProcessing
-                && importIsComplete
-                && download.hasAdmissibleInstalledArtifact())
-                || importedWithoutRetainedSource {
+            if download.isFinishedProcessing && !download.isFailed && importIsComplete
+                && (importedWithoutRetainedSource || download.hasAdmissibleInstalledArtifact()) {
                 return
             }
         }
@@ -2438,23 +2649,32 @@ extension DownloadController {
         let hasProcessableLocalArtifact = await hasProcessableArtifactOrPendingReceipt(
             for: download
         )
-            if hasProcessableLocalArtifact || importedWithoutRetainedSource {
-                if importedWithoutRetainedSource {
-                    do {
-                        try await markDownloadAsProcessed(download)
-                    } catch {
-                        await markDownloadCancelled(download, error: error)
-                        return
-                    }
-                } else {
-                    // Validate/process an already-installed artifact before
-                    // checking the remote version, but keep its validators
-                    // anchored to the version that is actually installed.
-                    await finishDownload(
-                        download,
-                        recordSuccessfulDownload: false
-                    )
+        guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
+        if hasProcessableLocalArtifact || importedWithoutRetainedSource {
+            if importedWithoutRetainedSource {
+                do {
+                    try await markDownloadAsProcessed(download)
+                } catch {
+                    await markDownloadCancelled(download, error: error)
+                    return
                 }
+            } else {
+                // Validate/process an already-installed artifact before
+                // checking the remote version, but keep its validators
+                // anchored to the version that is actually installed.
+                await finishDownload(
+                    download,
+                    recordSuccessfulDownload: false
+                )
+            }
+            guard !Task.isCancelled, !(await isPausedForBackgrounding),
+                  !download.isFailed, download.isFinishedProcessing else { return }
+            // This descriptor can only install the pinned bytes. A missing
+            // validator is not a reason to replace a verified installation.
+            if download.localDestinationChecksum != nil,
+               importedWithoutRetainedSource || download.hasVerifiedLocalDestinationChecksumMarker() {
+                return
+            }
             let updateCheckInterval = TimeInterval(60 * 60 * 2)
             if shouldCheckForUpdates,
                download.lastCheckedETagAt == nil
@@ -2479,10 +2699,7 @@ extension DownloadController {
                         }
                     }
                     if modified {
-                    await self.download(
-                        download,
-                        updatesRemoteModifiedAt: true
-                    )
+                        await self.download(download, updatesRemoteModifiedAt: true)
                     }
                 case .unavailable:
                     break
@@ -2491,7 +2708,6 @@ extension DownloadController {
         } else {
             await self.download(download)
         }
-        //        }
     }
     
     @DownloadActor
@@ -2501,7 +2717,7 @@ extension DownloadController {
         remoteModifiedAt: Date? = nil,
         updatesRemoteModifiedAt: Bool = false
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         switch await admit(download) {
         case .owner:
             break
@@ -2522,7 +2738,7 @@ extension DownloadController {
             _ = await existing.completion.wait()
             return
         }
-        guard !Task.isCancelled,
+        guard !Task.isCancelled, !isPausedForBackgrounding,
               downloadAttemptIDs[download.id] == nil else { return }
         let previousProcessingTask = processingTasks[download.id]?.task
         let previousRecoveryTask = checksumRecoveryTasks[download.id]?.task
@@ -2545,7 +2761,7 @@ extension DownloadController {
             // start processing the old destination during the replacement GET.
             await previousRecoveryTask?.value
             await previousProcessingTask?.value
-            guard !Task.isCancelled,
+            guard !Task.isCancelled, !isPausedForBackgrounding,
                   downloadAttemptIDs[download.id] == downloadAttemptID else { return }
             if let transferResult = await performDownload(
                 download,
@@ -2901,15 +3117,26 @@ extension DownloadController {
 
     @DownloadActor
     func cancelLongRunningWorkForBackgrounding() async {
-        remoteModificationChecksPaused = true
-        remoteModificationGeneration &+= 1
+        let direct = beginDirectLifecycleIntent(.background)
+        direct.foregroundTaskToCancel?.cancel()
+        _ = await performBackgroundCancellation(lifecycleGeneration: nil)
+        let completedNormally = currentLifecycleState() == (direct.generation, .background)
+        recordCompletedLifecycleIntent(
+            completedNormally ? .background : nil,
+            forGeneration: direct.generation
+        )
+    }
+
+    @DownloadActor
+    private func performBackgroundCancellation(
+        lifecycleGeneration: UInt64?
+    ) async -> Bool {
+        if lifecycleGeneration != nil, currentLifecycleIntent() != .background {
+            return false
+        }
         // Capture before the first actor hop: registry cleanup or foreground
         // replacement must not change which producers this drain joins.
-        let work = Array(downloadTasks.values) + Array(processingTasks.values)
-            + Array(checksumRecoveryTasks.values)
-        let remoteChecks = remoteModificationTasks.values.map(\.task)
-        work.forEach { $0.task.cancel() }
-        remoteChecks.forEach { $0.cancel() }
+        let (work, remoteChecks) = captureAndCancelBackgroundWork()
 #if DEBUG
         await backgroundDrainDidCaptureWork?()
 #endif
@@ -2918,13 +3145,31 @@ extension DownloadController {
         // foregrounding while this drain is suspended. Join only captured owners.
         for record in work { await record.task.value }
         for check in remoteChecks { _ = await check.value }
+        return true
     }
 
     @DownloadActor
     func resumeRecoverableDownloadsAfterForegrounding() async {
+        let direct = beginDirectLifecycleIntent(.foreground)
+        await performForegroundRecovery(lifecycleGeneration: direct.generation)
+        recordCompletedForegroundLifecycleIntent(
+            completedNormally: !Task.isCancelled,
+            forGeneration: direct.generation
+        )
+    }
+
+    @DownloadActor
+    private func performForegroundRecovery(
+        lifecycleGeneration: UInt64?
+    ) async {
+        guard !Task.isCancelled else { return }
+        if lifecycleGeneration != nil, currentLifecycleIntent() == .background {
+            return
+        }
         remoteModificationChecksPaused = false
         let downloads = await MainActor.run { Array(assuredDownloads) }
         for download in downloads {
+            guard !Task.isCancelled, !isPausedForBackgrounding else { return }
             let state = await MainActor.run {
                 (
                     isFailed: download.isFailed,
@@ -2933,6 +3178,7 @@ extension DownloadController {
                     isFinishedProcessing: download.isFinishedProcessing
                 )
             }
+            guard !Task.isCancelled, !isPausedForBackgrounding else { return }
             let hasRecoverableFile = await download.existsLocally()
             let hasProcessableLocalArtifact = await hasProcessableArtifactOrPendingReceipt(
                 for: download
@@ -2941,18 +3187,30 @@ extension DownloadController {
             let importedWithoutRetainedSource = isImported
                 && (download as? ImportableDownloadable)?.deleteAfterImport == true
 
+            guard !Task.isCancelled, !isPausedForBackgrounding else { return }
+            if importedWithoutRetainedSource {
+                if !state.isFinishedProcessing || state.isFailed || completionMetadataRetryDownloadIDs.contains(download.id) {
+                    do {
+                        try await markDownloadAsProcessed(download)
+                    } catch {
+                        if !Task.isCancelled && !isPausedForBackgrounding {
+                            await markDownloadCancelled(download, error: error)
+                        }
+                    }
+                }
+                continue
+            }
+
             if state.isFinishedProcessing {
                 if completionMetadataRetryDownloadIDs.contains(download.id),
-                   hasProcessableLocalArtifact || importedWithoutRetainedSource {
+                   hasProcessableLocalArtifact {
                     await finishDownload(
                         download,
                         recordSuccessfulDownload: false
                     )
                     continue
                 }
-                if (hasRecoverableFile
-                    && download.hasAdmissibleInstalledArtifact())
-                    || importedWithoutRetainedSource {
+                if hasRecoverableFile && download.hasAdmissibleInstalledArtifact() {
                     continue
                 }
                 if hasProcessableLocalArtifact {
@@ -3063,7 +3321,7 @@ extension DownloadController {
         updatesRemoteModifiedAt: Bool = false,
         recordSuccessfulDownload: Bool = true
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         switch await admit(download) {
         case .owner:
             break
@@ -3084,7 +3342,7 @@ extension DownloadController {
         }
 
         if await joinCurrentWorkIfNeeded(for: download.id) { return }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         await finishDownloadedFile(
             download,
             etag: etag,
@@ -3182,7 +3440,7 @@ extension DownloadController {
         remoteModifiedAt: Date? = nil,
         updatesRemoteModifiedAt: Bool = false
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         switch await admit(download) {
         case .owner:
             break
@@ -3243,6 +3501,7 @@ extension DownloadController {
             return
         }
 
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         let taskID = UUID()
         let completion = DownloadWorkCompletion()
         let task = Task { @DownloadActor [weak self] in
@@ -3251,7 +3510,7 @@ extension DownloadController {
             defer {
                 clearChecksumRecoveryTask(forDownloadID: download.id, taskID: taskID)
             }
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, !isPausedForBackgrounding else {
                 await markDownloadCancelled(download)
                 return
             }
@@ -3261,7 +3520,7 @@ extension DownloadController {
                 remoteModifiedAt: remoteModifiedAt,
                 updatesRemoteModifiedAt: updatesRemoteModifiedAt
             )
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, !isPausedForBackgrounding else {
                 discardTransferredCandidate(transferResult, for: download)
                 await markDownloadCancelled(download)
                 return
@@ -4170,7 +4429,7 @@ extension DownloadController {
         for download: Downloadable,
         importedWithoutRetainedSource: Bool = false
     ) async -> RemoteModificationCheckResult {
-        guard !Task.isCancelled, !remoteModificationChecksPaused else { return .unavailable }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return .unavailable }
         let generation = remoteModificationGeneration
         let id = UUID()
         let task = Task { @DownloadActor in
@@ -4186,7 +4445,7 @@ extension DownloadController {
         } onCancel: {
             task.cancel()
         }
-        guard !Task.isCancelled, !task.isCancelled, !remoteModificationChecksPaused,
+        guard !Task.isCancelled, !task.isCancelled, !isPausedForBackgrounding,
               remoteModificationGeneration == generation else { return .unavailable }
         return result
     }
@@ -4197,7 +4456,7 @@ extension DownloadController {
         importedWithoutRetainedSource: Bool
     ) async -> RemoteModificationCheckResult {
         await download.waitForDownloadMetadata()
-        guard !Task.isCancelled, !remoteModificationChecksPaused else { return .unavailable }
+        guard !Task.isCancelled, !isPausedForBackgrounding else { return .unavailable }
         var request = URLRequest(url: download.url)
         request.httpMethod = "HEAD"
         do {
