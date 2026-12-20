@@ -41,10 +41,17 @@ fileprivate func checksumVerificationFileIdentity(
           let modificationDate = fileAttributes[.modificationDate] as? Date else {
         return nil
     }
+    let rawFileSystemNumber = (fileAttributes[.systemNumber] as? NSNumber)?.uint64Value
+#if DEBUG
+    let fileSystemNumber = DownloadController.fileSystemNumberTransform?(rawFileSystemNumber)
+        ?? rawFileSystemNumber
+#else
+    let fileSystemNumber = rawFileSystemNumber
+#endif
     return ChecksumVerificationFileIdentity(
         fileSize: fileSize,
         modificationTimeIntervalSince1970: modificationDate.timeIntervalSince1970,
-        fileSystemNumber: (fileAttributes[.systemNumber] as? NSNumber)?.uint64Value,
+        fileSystemNumber: fileSystemNumber,
         fileSystemFileNumber: (fileAttributes[.systemFileNumber] as? NSNumber)?.uint64Value
     )
 }
@@ -124,13 +131,57 @@ private func hasSameDownloadValidatorResource(_ lhs: URL, _ rhs: URL) -> Bool {
 
 private func installedArtifactReceipt(
     _ receipt: InstalledArtifactReceipt,
-    matches identity: ChecksumVerificationFileIdentity
+    matches identity: ChecksumVerificationFileIdentity,
+    allowingFileSystemNumberDrift: Bool = false
 ) -> Bool {
     receipt.byteCount == identity.fileSize
         && receipt.modificationTimeIntervalSince1970
             == identity.modificationTimeIntervalSince1970
-        && receipt.fileSystemNumber == identity.fileSystemNumber
+        && (allowingFileSystemNumberDrift
+            || receipt.fileSystemNumber == identity.fileSystemNumber)
         && receipt.fileSystemFileNumber == identity.fileSystemFileNumber
+}
+
+fileprivate enum InstalledArtifactReceiptValidationResult: Sendable {
+    case missing
+    case matched(InstalledArtifactReceipt)
+    case mismatched
+    case transientError(Error)
+
+    var matchedReceipt: InstalledArtifactReceipt? {
+        if case .matched(let receipt) = self {
+            return receipt
+        }
+        return nil
+    }
+
+    var isMatched: Bool {
+        matchedReceipt != nil
+    }
+
+    var isTransientError: Bool {
+        if case .transientError = self {
+            return true
+        }
+        return false
+    }
+}
+
+private func isMissingFileError(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain,
+       nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError {
+        return true
+    }
+    if nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(ENOENT) {
+        return true
+    }
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+       underlying.domain == NSPOSIXErrorDomain,
+       underlying.code == Int(ENOENT) {
+        return true
+    }
+    return false
 }
 
 private enum InstalledArtifactReceiptValidationError: LocalizedError {
@@ -733,60 +784,138 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     }
 
     func hasProcessableLocalArtifact() -> Bool {
-        if FileManager.default.fileExists(atPath: localDestination.path) {
-            return localDestinationChecksum != nil
-                || validInstalledArtifactReceipt() != nil
+        if localDestinationChecksum != nil {
+            return FileManager.default.fileExists(atPath: localDestination.path) || localArchive != nil
         }
-        return localArchive != nil
+        let state = installedArtifactReceiptValidationState()
+        return state.isMatched || (!state.isTransientError && localArchive != nil)
     }
 
     func validInstalledArtifactReceipt() -> InstalledArtifactReceipt? {
+        if case .matched(let validatedReceipt) = installedArtifactReceiptValidationState() {
+            return validatedReceipt
+        }
+        return nil
+    }
+
+    func hasTransientlyUnreadableInstalledArtifactReceipt() -> Bool {
+        if case .transientError = installedArtifactReceiptValidationState() {
+            return true
+        }
+        return false
+    }
+
+    fileprivate func installedArtifactReceiptValidationState() -> InstalledArtifactReceiptValidationResult {
         let receipt: InstalledArtifactReceipt
         do {
             guard let storedReceipt = try metadataStore.installedArtifactReceipt(
                 sourceURL: url,
                 destinationURL: localDestination
             ) else {
-                return nil
+                return .missing
             }
             receipt = storedReceipt
-        } catch {
+        } catch is DecodingError {
             try? removeInstalledArtifactReceipt()
-            return nil
+            return .mismatched
+        } catch {
+            return isMissingFileError(error) ? .missing : .transientError(error)
         }
 
-        guard installedArtifactMatches(receipt) else {
+        switch validateInstalledArtifact(receipt) {
+        case .missing:
+            return .missing
+        case .matched(let validatedReceipt):
+            if validatedReceipt != receipt {
+                try? metadataStore.saveInstalledArtifactReceipt(
+                    validatedReceipt,
+                    sourceURL: url,
+                    destinationURL: localDestination
+                )
+            }
+            return .matched(validatedReceipt)
+        case .mismatched:
             if !Task.isCancelled {
                 try? removeInstalledArtifactReceipt()
             }
-            return nil
+            return .mismatched
+        case .transientError(let error):
+            // Preserve the durable receipt when the file is temporarily unreadable
+            // (e.g. iOS Data Protection while locked or task cancellation).
+            return .transientError(error)
         }
-        return receipt
     }
 
-    func installedArtifactMatches(_ receipt: InstalledArtifactReceipt) -> Bool {
+    fileprivate func validateInstalledArtifact(
+        _ receipt: InstalledArtifactReceipt
+    ) -> InstalledArtifactReceiptValidationResult {
         let standardizedSourceURL = standardizedArtifactSourceURL(url)
         let standardizedDestinationURL = localDestination.standardizedFileURL
         guard receipt.schemaVersion == InstalledArtifactReceipt.currentSchemaVersion,
               receipt.requestedSourceURL == standardizedSourceURL,
-              receipt.destinationURL == standardizedDestinationURL,
-              let attributes = try? FileManager.default.attributesOfItem(
-                atPath: localDestination.path
-              ),
-              let initialIdentity = checksumVerificationFileIdentity(
-                from: attributes
-              ),
-              installedArtifactReceipt(receipt, matches: initialIdentity),
-              let digest = try? sha256Checksum(for: localDestination),
-              digest == receipt.sha256Digest,
-              let currentAttributes = try? FileManager.default.attributesOfItem(
-                atPath: localDestination.path
-              ),
-              checksumVerificationFileIdentity(from: currentAttributes)
-                == initialIdentity else {
-            return false
+              receipt.destinationURL == standardizedDestinationURL else {
+            return .mismatched
         }
-        return true
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try FileManager.default.attributesOfItem(
+                atPath: localDestination.path
+            )
+        } catch {
+            return isMissingFileError(error) ? .mismatched : .transientError(error)
+        }
+        guard let initialIdentity = checksumVerificationFileIdentity(from: attributes),
+              installedArtifactReceipt(
+                receipt,
+                matches: initialIdentity,
+                allowingFileSystemNumberDrift: true
+              ) else {
+            return .mismatched
+        }
+        let digest: String
+        do {
+            digest = try sha256Checksum(for: localDestination)
+        } catch let error as CancellationError {
+            return .transientError(error)
+        } catch {
+            return isMissingFileError(error) ? .mismatched : .transientError(error)
+        }
+        guard digest == receipt.sha256Digest else {
+            return .mismatched
+        }
+        let currentAttributes: [FileAttributeKey: Any]
+        do {
+            currentAttributes = try FileManager.default.attributesOfItem(
+                atPath: localDestination.path
+            )
+        } catch {
+            return isMissingFileError(error) ? .mismatched : .transientError(error)
+        }
+        guard checksumVerificationFileIdentity(from: currentAttributes) == initialIdentity else {
+            return .mismatched
+        }
+        if receipt.fileSystemNumber != initialIdentity.fileSystemNumber {
+            let refreshed = InstalledArtifactReceipt(
+                schemaVersion: receipt.schemaVersion,
+                requestedSourceURL: receipt.requestedSourceURL,
+                finalResponseURL: receipt.finalResponseURL,
+                destinationURL: receipt.destinationURL,
+                sha256Digest: receipt.sha256Digest,
+                byteCount: initialIdentity.fileSize,
+                modificationTimeIntervalSince1970: initialIdentity.modificationTimeIntervalSince1970,
+                fileSystemNumber: initialIdentity.fileSystemNumber,
+                fileSystemFileNumber: initialIdentity.fileSystemFileNumber
+            )
+            return .matched(refreshed)
+        }
+        return .matched(receipt)
+    }
+
+    func installedArtifactMatches(_ receipt: InstalledArtifactReceipt) -> Bool {
+        if case .matched = validateInstalledArtifact(receipt) {
+            return true
+        }
+        return false
     }
 
     func makeInstalledArtifactReceipt(
@@ -1623,6 +1752,9 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
     // Scoped checksum-worker interception for cancellation behavior tests.
     // Called once per SHA-1 hash; never a process-global replacement.
     @TaskLocal static var checksumReadObserver: (@Sendable () -> Void)?
+#if DEBUG
+    @TaskLocal static var fileSystemNumberTransform: (@Sendable (UInt64?) -> UInt64?)?
+#endif
 
     public let objectWillChange = ObservableObjectPublisher()
     
@@ -2192,10 +2324,8 @@ public extension DownloadController {
                 deletingOrphansIn: deletingOrphansIn,
                 excludingFromDeletion: downloadSet
             )
-            guard !Task.isCancelled, !isPausedForBackgrounding else { break }
-            if download is ImportableDownloadable {
-                _ = try? await download.awaitCompletionOrFailure()
-            }
+            // The single-item call joins the transfer and importer it admits.
+            // An unreadable installation defers both and has no terminal event to await.
         }
     }
     
@@ -2468,18 +2598,21 @@ extension DownloadController {
     }
 
     @DownloadActor
-    private func hasProcessableArtifactOrPendingReceipt(
+    private func inspectLocalArtifact(
         for download: Downloadable
-    ) -> Bool {
-        if download.hasProcessableLocalArtifact() {
-            return true
+    ) -> (processable: Bool, admissible: Bool, deferred: Bool) {
+        let pinned = download.localDestinationChecksum != nil
+        let state = pinned ? nil : download.installedArtifactReceiptValidationState()
+        let admissible = state?.isMatched ?? download.hasVerifiedLocalDestinationChecksumMarker()
+        if admissible { return (true, true, false) }
+        if let pending = pendingInstalledArtifactReceipts[download.id] {
+            let validation = download.validateInstalledArtifact(pending.receipt)
+            if validation.isMatched { return (true, false, false) }
+            if validation.isTransientError { return (false, false, true) }
         }
-        guard let pendingReceipt = pendingInstalledArtifactReceipts[
-            download.id
-        ] else {
-            return false
-        }
-        return download.installedArtifactMatches(pendingReceipt.receipt)
+        if state?.isTransientError == true { return (false, false, true) }
+        let installed = pinned && FileManager.default.fileExists(atPath: download.localDestination.path)
+        return (installed || download.localArchive != nil, false, false)
     }
 
     @DownloadActor
@@ -2646,9 +2779,9 @@ extension DownloadController {
         let isImported = await (download as? ImportableDownloadable)?.isImported() ?? false
         let importedWithoutRetainedSource = isImported
             && (download as? ImportableDownloadable)?.deleteAfterImport == true
-        let hasProcessableLocalArtifact = await hasProcessableArtifactOrPendingReceipt(
-            for: download
-        )
+        let inspection = await inspectLocalArtifact(for: download)
+        if inspection.deferred && !importedWithoutRetainedSource { return }
+        let hasProcessableLocalArtifact = inspection.processable
         guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
         if hasProcessableLocalArtifact || importedWithoutRetainedSource {
             if importedWithoutRetainedSource {
@@ -3180,9 +3313,8 @@ extension DownloadController {
             }
             guard !Task.isCancelled, !isPausedForBackgrounding else { return }
             let hasRecoverableFile = await download.existsLocally()
-            let hasProcessableLocalArtifact = await hasProcessableArtifactOrPendingReceipt(
-                for: download
-            )
+            let inspection = inspectLocalArtifact(for: download)
+            let hasProcessableLocalArtifact = inspection.processable
             let isImported = await (download as? ImportableDownloadable)?.isImported() ?? false
             let importedWithoutRetainedSource = isImported
                 && (download as? ImportableDownloadable)?.deleteAfterImport == true
@@ -3201,6 +3333,7 @@ extension DownloadController {
                 continue
             }
 
+            if inspection.deferred { continue }
             if state.isFinishedProcessing {
                 if completionMetadataRetryDownloadIDs.contains(download.id),
                    hasProcessableLocalArtifact {
@@ -3210,7 +3343,7 @@ extension DownloadController {
                     )
                     continue
                 }
-                if hasRecoverableFile && download.hasAdmissibleInstalledArtifact() {
+                if hasRecoverableFile && inspection.admissible {
                     continue
                 }
                 if hasProcessableLocalArtifact {
@@ -3664,22 +3797,21 @@ extension DownloadController {
                 } else {
                     false
                 }
-                let completionReceipt: InstalledArtifactReceipt?
-                if importDeletedSource {
-                    completionReceipt = nil
-                } else if let pendingReceipt = pendingInstalledArtifactReceipts[receiptKey] {
-                    guard download.installedArtifactMatches(pendingReceipt.receipt) else {
-                        throw InstalledArtifactReceiptValidationError
-                            .missingOrInvalid(download.localDestination)
+                var completionReceipt: InstalledArtifactReceipt?
+                if !importDeletedSource {
+                    let pending = pendingInstalledArtifactReceipts[receiptKey]
+                    let validation = pending.map { download.validateInstalledArtifact($0.receipt) }
+                        ?? download.installedArtifactReceiptValidationState()
+                    switch validation {
+                    case .matched(let receipt):
+                        if pending != nil { try download.persistInstalledArtifactReceipt(receipt) }
+                        completionReceipt = receipt
+                    case .transientError(let error):
+                        if error is CancellationError { throw error }
+                        throw DownloadLocalFileInspectionError(url: download.localDestination, underlyingError: error)
+                    case .missing, .mismatched:
+                        throw InstalledArtifactReceiptValidationError.missingOrInvalid(download.localDestination)
                     }
-                    try download.persistInstalledArtifactReceipt(pendingReceipt.receipt)
-                    completionReceipt = pendingReceipt.receipt
-                } else {
-                    guard let receipt = download.validInstalledArtifactReceipt() else {
-                        throw InstalledArtifactReceiptValidationError
-                            .missingOrInvalid(download.localDestination)
-                    }
-                    completionReceipt = receipt
                 }
                 let metadata = download.cachedDownloadMetadata
                 let successfulMetadata = pendingInstalledArtifactReceipts[
@@ -3717,7 +3849,7 @@ extension DownloadController {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled {
                     await markDownloadCancelled(download, error: error)
                 } else {
-                    if !(error is DownloadMetadataPersistenceError) {
+                    if !(error is DownloadMetadataPersistenceError || error is DownloadLocalFileInspectionError) {
                         completionMetadataRetryDownloadIDs.remove(download.id)
                         pendingInstalledArtifactReceipts[
                             download.id
@@ -3730,9 +3862,17 @@ extension DownloadController {
             }
             return
         }
-        let existingInstalledArtifactReceipt = transferredFileURL == nil
-            ? download.validInstalledArtifactReceipt()
-            : nil
+        let inspection = transferredFileURL == nil && download.localDestinationChecksum == nil
+            ? download.installedArtifactReceiptValidationState() : nil
+        if case .transientError(let error) = inspection {
+            if error is CancellationError {
+                await markDownloadCancelled(download, error: error)
+            } else {
+                await publishProcessingFailure(error, for: download, statusText: "Unable to read installed download")
+            }
+            return
+        }
+        let existingInstalledArtifactReceipt = inspection?.matchedReceipt
         if !recordSuccessfulDownload,
            download.localDestinationChecksum == nil,
            let existingInstalledArtifactReceipt {
@@ -3741,21 +3881,33 @@ extension DownloadController {
             } else {
                 true
             }
-            if importIsComplete,
-               download.installedArtifactMatches(
-                existingInstalledArtifactReceipt
-               ),
-               !Task.isCancelled,
-               processingTasks[download.id]?.id == processingTaskID {
+            guard processingTasks[download.id]?.id == processingTaskID else { return }
+            guard !Task.isCancelled else {
+                await markDownloadCancelled(download)
+                return
+            }
+            let refreshed: InstalledArtifactReceipt
+            switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
+            case .matched(let receipt):
+                refreshed = receipt
+            case .transientError(let error):
+                await publishProcessingFailure(error, for: download, statusText: "Unable to read installed download")
+                return
+            case .missing, .mismatched:
+                await publishProcessingFailure(DownloadFinalCompletionSourceChanged(url: download.localDestination),
+                                               for: download, statusText: "Download changed before completion")
+                return
+            }
+            if importIsComplete {
                 try? FileManager.default.removeItemIfPresent(
                     at: download.compressedFileURL
                 )
                 do {
-                    await MainActor.run {
-                        download.fileSize = existingInstalledArtifactReceipt.byteCount
+                    if refreshed != existingInstalledArtifactReceipt {
+                        try download.persistInstalledArtifactReceipt(refreshed)
                     }
-                    try await publishSuccessfulCompletion(download,
-                        requiringInstalledArtifact: existingInstalledArtifactReceipt)
+                    await MainActor.run { download.fileSize = refreshed.byteCount }
+                    try await publishSuccessfulCompletion(download, requiringInstalledArtifact: refreshed)
                     clearDownloadStatusObservers(forDownloadID: download.id)
                 } catch {
                     // Final rejection settles this owner without deleting the

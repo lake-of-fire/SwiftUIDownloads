@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import XCTest
 @testable import SwiftUIDownloads
@@ -466,6 +467,413 @@ private struct ValidatorMetadataStore: DownloadableMetadataStore {
 final class DownloadRemoteLifecycleTests: XCTestCase {
 
 #if DEBUG
+    func testInstalledArtifactReceiptSurvivesFileSystemNumberDriftAndTransientReadError() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-receipt-resilience-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "receipt-resilience-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("animcjk-unpinned-archive".utf8)
+        let destination = root.appendingPathComponent("animcjk.tar")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://swiftui-downloads-receipt.test/animcjk.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+        let download = Downloadable(
+            url: source,
+            name: "AnimCJK",
+            localDestination: destination,
+            metadataStore: store
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+        await controller.finishDownload(download, etag: "\"etag-1\"")
+
+        let originalReceipt = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+        // Simulate an OS reboot/volume remount shifting fileSystemNumber (st_dev) while
+        // size, mtime, inode, and SHA-256 remain identical.
+        let driftedReceipt = InstalledArtifactReceipt(
+            schemaVersion: originalReceipt.schemaVersion,
+            requestedSourceURL: originalReceipt.requestedSourceURL,
+            finalResponseURL: originalReceipt.finalResponseURL,
+            destinationURL: originalReceipt.destinationURL,
+            sha256Digest: originalReceipt.sha256Digest,
+            byteCount: originalReceipt.byteCount,
+            modificationTimeIntervalSince1970: originalReceipt.modificationTimeIntervalSince1970,
+            fileSystemNumber: (originalReceipt.fileSystemNumber ?? 0) &+ 7,
+            fileSystemFileNumber: originalReceipt.fileSystemFileNumber
+        )
+        try store.saveInstalledArtifactReceipt(driftedReceipt, sourceURL: source, destinationURL: destination)
+
+        let validatedAfterDrift = download.validInstalledArtifactReceipt()
+        XCTAssertNotNil(validatedAfterDrift)
+        XCTAssertEqual(validatedAfterDrift?.fileSystemNumber, originalReceipt.fileSystemNumber)
+
+        // Simulate a transient unreadable file (e.g. Data Protection while device is locked):
+        // validation returns nil, but must NOT permanently delete the durable receipt.
+#if canImport(Darwin)
+        try XCTSkipIf(geteuid() == 0, "chmod 000 does not block file reads when running as root")
+#endif
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: destination.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        }
+        XCTAssertNil(download.validInstalledArtifactReceipt())
+        XCTAssertTrue(download.hasTransientlyUnreadableInstalledArtifactReceipt())
+        XCTAssertNotNil(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination),
+            "Transient read failure must preserve stored receipt instead of forcing a redownload"
+        )
+
+        // Ensure `ensureDownloaded` also defers instead of triggering a network redownload
+        // while the installed artifact is transiently unreadable (e.g. Data Protection locked).
+        let attemptExecutor = SuccessfulRemoteAttemptExecutor(etag: "remote-redownload", payload: Data("unexpected".utf8))
+        let guardedController = DownloadController(
+            session: session,
+            attemptExecutor: { download, session in
+                try await attemptExecutor.execute(download: download, session: session)
+            }
+        )
+        await guardedController.ensureDownloaded(download: download)
+        let lockedAttemptCount = await attemptExecutor.count()
+        XCTAssertEqual(lockedAttemptCount, 0, "Transient read failure must not trigger a network redownload")
+        XCTAssertNotNil(try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        XCTAssertNotNil(download.validInstalledArtifactReceipt())
+        XCTAssertFalse(download.hasTransientlyUnreadableInstalledArtifactReceipt())
+    }
+
+    func testTransientReadErrorOnImportableInArrayEnsureDownloadedDoesNotHangAndPreservesDestination() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-importable-transient-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "importable-transient-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("importable-unpinned-archive".utf8)
+        let destination = root.appendingPathComponent("archive.tar")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://swiftui-downloads-importable.test/archive.tar"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let setupConfiguration = URLSessionConfiguration.ephemeral
+        setupConfiguration.protocolClasses = [UnavailableHEADURLProtocol.self]
+        let setupSession = URLSession(configuration: setupConfiguration)
+        defer { setupSession.invalidateAndCancel() }
+        let setupController = DownloadController(session: setupSession)
+        let initialDownload = ImportableDownloadable(
+            url: source,
+            name: "Importable Archive",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+        await setupController.finishDownload(initialDownload, etag: "\"etag-1\"")
+        XCTAssertNotNil(try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination))
+
+#if canImport(Darwin)
+        try XCTSkipIf(geteuid() == 0, "chmod 000 does not block file reads when running as root")
+#endif
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: destination.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        }
+
+        let importCounter = HEADRequestCounter()
+        let relaunchDownload = ImportableDownloadable(
+            url: source,
+            name: "Importable Archive Relaunch",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { false },
+            importHandler: { _, _ in
+                importCounter.recordRequest()
+            }
+        )
+        let attemptExecutor = SuccessfulRemoteAttemptExecutor(
+            etag: "remote-redownload",
+            payload: Data("unexpected".utf8)
+        )
+        let controller = DownloadController(
+            session: setupSession,
+            attemptExecutor: { download, session in
+                try await attemptExecutor.execute(download: download, session: session)
+            }
+        )
+
+        let settled = expectation(description: "ensureDownloaded([importable]) settles without hanging on transient read error")
+        let ensureTask = Task {
+            await controller.ensureDownloaded([relaunchDownload])
+            settled.fulfill()
+        }
+        let result = await XCTWaiter.fulfillment(of: [settled], timeout: 5)
+        if result != .completed {
+            ensureTask.cancel()
+        }
+        await ensureTask.value
+        XCTAssertEqual(result, .completed, "ensureDownloaded([importable]) must not hang forever when deferred on transient read error")
+        let attemptCount = await attemptExecutor.count()
+        XCTAssertEqual(attemptCount, 0)
+        XCTAssertEqual(importCounter.requestCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNotNil(try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination))
+
+        // Direct finishDownload on a transiently unreadable unpinned destination must also preserve it.
+        await controller.finishDownload(relaunchDownload, recordSuccessfulDownload: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNotNil(try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        await controller.ensureDownloaded([relaunchDownload])
+        XCTAssertEqual(importCounter.requestCount, 1)
+        let recoveredState = await MainActor.run { (relaunchDownload.isFinishedProcessing, relaunchDownload.isFailed) }
+        XCTAssertTrue(recoveredState.0)
+        XCTAssertFalse(recoveredState.1)
+    }
+
+    func testHasProcessableLocalArtifactReturnsFalseOnTransientReceiptReadErrorEvenWithCompressedArchive() async throws {
+#if canImport(Darwin)
+        try XCTSkipIf(geteuid() == 0, "chmod 000 does not block file reads when running as root")
+#endif
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-processable-transient-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "processable-transient-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("installed-payload".utf8)
+        let compressedPayload = try payload.compressed(using: COMPRESSION_BROTLI)
+        let destination = root.appendingPathComponent("archive.txt")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://processable-transient.test/archive.txt.br"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+        let download = Downloadable(
+            url: source,
+            name: "Transient Processable Check",
+            localDestination: destination,
+            metadataStore: store
+        )
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let controller = DownloadController(session: session)
+        await controller.finishDownload(download, etag: "\"etag-1\"")
+        XCTAssertNotNil(download.validInstalledArtifactReceipt())
+
+        // Leave a `.br` archive alongside the installed artifact, then make the installed
+        // artifact transiently unreadable (e.g. Data Protection while locked).
+        try compressedPayload.write(to: download.compressedFileURL)
+        XCTAssertTrue(download.hasProcessableLocalArtifact())
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: destination.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        }
+        XCTAssertTrue(download.hasTransientlyUnreadableInstalledArtifactReceipt())
+        XCTAssertFalse(
+            download.hasProcessableLocalArtifact(),
+            "Transient receipt inspection errors must return false from hasProcessableLocalArtifact() consistently with inspectLocalArtifact(for:)"
+        )
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        XCTAssertTrue(download.hasProcessableLocalArtifact())
+    }
+
+    func testFileMutationDuringIsImportedDoesNotBypassReceiptValidationOrMintReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-toctou-receipt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "toctou-receipt-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let originalPayload = Data("original-verified-bytes".utf8)
+        let corruptedPayload = Data("corrupted-untrusted-replacement-bytes".utf8)
+        let destination = root.appendingPathComponent("artifact.bin")
+        try originalPayload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://toctou-receipt.test/artifact.bin"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let setupController = DownloadController(session: session)
+        let setupDownload = ImportableDownloadable(
+            url: source,
+            name: "Initial Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+        await setupController.finishDownload(setupDownload, etag: "\"etag-v1\"")
+        let originalReceipt = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+
+        let importCounter = HEADRequestCounter()
+        let mutatedDownload = ImportableDownloadable(
+            url: source,
+            name: "Mutated During IsImported",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: {
+                // Simulate external overwrite while isImported() is suspended.
+                try? corruptedPayload.write(to: destination, options: .atomic)
+                return true
+            },
+            importHandler: { _, _ in
+                importCounter.recordRequest()
+            }
+        )
+        let controller = DownloadController(session: session)
+        await controller.finishDownload(mutatedDownload, recordSuccessfulDownload: false)
+
+        let state = await MainActor.run { (mutatedDownload.isFailed, mutatedDownload.isFinishedDownloading) }
+        XCTAssertTrue(state.0, "Mutation during isImported() must fail validation instead of reusing stale receipt")
+        XCTAssertFalse(state.1)
+        XCTAssertEqual(importCounter.requestCount, 0, "Corrupted replacement must never be passed to importHandler")
+        let storedReceipt = try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        XCTAssertNotEqual(
+            storedReceipt?.byteCount,
+            UInt64(corruptedPayload.count),
+            "Must never mint a valid receipt for mutated bytes"
+        )
+        XCTAssertNil(mutatedDownload.validInstalledArtifactReceipt())
+        _ = originalReceipt
+    }
+
+    func testFastPathImportableFileSystemNumberDriftRefreshesReceiptBeforeStrictCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-fastpath-fs-drift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "fastpath-fs-drift-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let payload = Data("fastpath-importable-fs-drift-payload".utf8)
+        let destination = root.appendingPathComponent("artifact.bin")
+        try payload.write(to: destination)
+        let source = try XCTUnwrap(URL(string: "https://fastpath-fs-drift.test/artifact.bin"))
+        let store = UserDefaultsDownloadableMetadataStore(
+            userDefaults: defaults,
+            metadataCacheNamespace: suiteName
+        )
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let setupController = DownloadController(session: session)
+        let setupDownload = ImportableDownloadable(
+            url: source,
+            name: "Initial Fast-Path Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: { true },
+            importHandler: { _, _ in }
+        )
+        await setupController.finishDownload(
+            setupDownload,
+            etag: "\"etag-1\"",
+            updatesRemoteModifiedAt: true
+        )
+        let originalReceipt = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+        let originalFileSystemNumber = try XCTUnwrap(originalReceipt.fileSystemNumber)
+
+        final class FileSystemNumberDeltaBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var delta: UInt64 = 0
+            func set(_ newValue: UInt64) { lock.withLock { delta = newValue } }
+            func current() -> UInt64 { lock.withLock { delta } }
+        }
+        let deltaBox = FileSystemNumberDeltaBox()
+        let importCounter = HEADRequestCounter()
+        let fastPathController = DownloadController(session: session)
+        let fastPathDownload = ImportableDownloadable(
+            url: source,
+            name: "Fast-Path Drift Artifact",
+            localDestination: destination,
+            deleteAfterImport: false,
+            metadataStore: store,
+            isImported: {
+                // Simulate fileSystemNumber (st_dev) shifting while suspended in isImported().
+                deltaBox.set(17)
+                return true
+            },
+            importHandler: { _, _ in
+                importCounter.recordRequest()
+            }
+        )
+
+        await DownloadController.$fileSystemNumberTransform.withValue({ raw in
+            raw.map { $0 &+ deltaBox.current() }
+        }) {
+            await fastPathController.finishDownload(
+                fastPathDownload,
+                recordSuccessfulDownload: false
+            )
+        }
+
+        XCTAssertEqual(importCounter.requestCount, 0, "Drifted fast-path importable must not re-run importer")
+        let finalState = await MainActor.run {
+            (
+                fastPathDownload.isFinishedProcessing,
+                fastPathDownload.isFailed,
+                fastPathController.finishedDownloads.contains(fastPathDownload)
+            )
+        }
+        XCTAssertTrue(finalState.0)
+        XCTAssertFalse(
+            finalState.1,
+            "Fast-path importable completion must refresh drifted fileSystemNumber before strict completion"
+        )
+        XCTAssertTrue(finalState.2)
+        let persisted = try XCTUnwrap(
+            try store.installedArtifactReceipt(sourceURL: source, destinationURL: destination)
+        )
+        XCTAssertEqual(
+            persisted.fileSystemNumber,
+            originalFileSystemNumber &+ 17,
+            "Fast-path importable completion must persist the refreshed fileSystemNumber"
+        )
+    }
+
     func testChecksumPinnedVerifiedDownloadSkipsSpuriousHEADRedownloadWhenETagMissing() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftui-downloads-pinned-head-\(UUID().uuidString)", isDirectory: true)
