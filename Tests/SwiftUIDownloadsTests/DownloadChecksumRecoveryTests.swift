@@ -2662,6 +2662,42 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
     }
 
+    func testCancellingDirectRecoveryOwnerStopsTransferBeforeItCanInstall() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("direct-recovery-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("payload.bin")
+        let payload = Data("correct bytes".utf8)
+        let download = Downloadable(
+            url: URL(string: "https://swiftui-downloads-checksum.test/\(UUID().uuidString)")!,
+            name: "Direct recovery", localDestination: destination,
+            localDestinationChecksum: sha1Hex(payload)
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let gate = RetainedImportGate()
+        let entered = expectation(description: "Recovery transfer started")
+        let executor = ChecksumRecoveryAttemptExecutor(payload: payload)
+        let controller = DownloadController(session: session, attemptExecutor: { download, session in
+            entered.fulfill()
+            await gate.wait()
+            try Task.checkCancellation()
+            return try await executor.execute(download: download, session: session)
+        })
+
+        let owner = Task { await controller.recoverLocalChecksumFailure(for: download) }
+        await fulfillment(of: [entered], timeout: 5)
+        owner.cancel()
+        await gate.release()
+        await owner.value
+
+        let completed = await executor.recordedAttemptCount()
+        XCTAssertEqual(completed, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertFalse(download.hasVerifiedLocalDestinationChecksumMarker())
+    }
+
     func testConcurrentFinishAndDirectRecoveryUseOneDownloadAttempt() async throws {
         let tempDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent(

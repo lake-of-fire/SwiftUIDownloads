@@ -3284,7 +3284,13 @@ extension DownloadController {
             task: task,
             completion: completion
         )
-        await task.value
+        // Only the caller that created this recovery owns its cancellation.
+        // Other callers above wait for the existing attempt without revoking it.
+        await withTaskCancellationHandler(operation: {
+            await task.value
+        }, onCancel: {
+            task.cancel()
+        })
     }
 
     @DownloadActor
