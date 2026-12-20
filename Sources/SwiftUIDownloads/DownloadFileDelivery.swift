@@ -109,6 +109,10 @@ final class DownloadFileDelivery: @unchecked Sendable {
                 if fileManager.fileExists(atPath: destination.path) {
                     _ = try fileManager.replaceItemAt(destination, withItemAt: location)
                 } else {
+                    if let attributes = try? fileManager.attributesOfItem(atPath: destination.path),
+                       attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                        try fileManager.removeItem(at: destination)
+                    }
                     try fileManager.moveItem(at: location, to: destination)
                 }
                 let httpResponse = response as? HTTPURLResponse

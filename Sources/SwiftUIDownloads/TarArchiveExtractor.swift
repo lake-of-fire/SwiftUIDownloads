@@ -44,7 +44,7 @@ public enum TarArchiveExtractor {
                 throw TarArchiveExtractorError.pathTraversalDetected
             }
 
-            let size = parseOctal(header, offset: 124, length: 12)
+            let size = try parseOctal(header, offset: 124, length: 12)
             let typeflag = header[156]
             let isDirectory = typeflag == 53
             let isRegularFile = typeflag == 0 || typeflag == 48
@@ -71,6 +71,7 @@ public enum TarArchiveExtractor {
     }
 
     private static func paddingByteCount(forPayloadSize payloadSize: Int) -> Int {
+        guard payloadSize > 0 else { return 0 }
         let remainder = payloadSize % blockSize
         return remainder == 0 ? 0 : (blockSize - remainder)
     }
@@ -132,16 +133,26 @@ public enum TarArchiveExtractor {
             .map(String.init)
     }
 
-    private static func parseOctal(_ header: Data, offset: Int, length: Int) -> Int {
+    private static func parseOctal(_ header: Data, offset: Int, length: Int) throws -> Int {
         let slice = header.subdata(in: offset..<(offset + length))
-        let raw = String(bytes: slice, encoding: .ascii) ?? ""
+        guard let raw = String(bytes: slice, encoding: .ascii) else {
+            throw TarArchiveExtractorError.invalidArchive
+        }
         let upToNul = raw.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false)
             .first
             .map(String.init) ?? raw
         let trimmed = upToNul.trimmingCharacters(
             in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
         )
-        return Int(trimmed, radix: 8) ?? 0
+        if trimmed.isEmpty {
+            return 0
+        }
+        guard trimmed.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "7") }),
+              let parsed = Int(trimmed, radix: 8),
+              parsed >= 0 else {
+            throw TarArchiveExtractorError.invalidArchive
+        }
+        return parsed
     }
 
     private static func sanitizedRelativePath(_ path: String) -> String? {

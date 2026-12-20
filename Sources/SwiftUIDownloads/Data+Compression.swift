@@ -40,18 +40,18 @@ public extension Data {
             }
         )
 
-        var index = 0
-        let bufferSize = count
+        var index = startIndex
+        let end = endIndex
 
         while true {
-            let rangeLength = Swift.min(pageSize, bufferSize - index)
+            let rangeLength = Swift.min(pageSize, end - index)
 
             let subdata = self.subdata(in: index ..< index + rangeLength)
             index += rangeLength
 
             try filter.write(subdata)
 
-            if (rangeLength == 0) { break }
+            if rangeLength == 0 { break }
         }
 
         return outputData
@@ -66,11 +66,11 @@ public extension Data {
             throw DataCompressionError.unsupportedAlgorithm(algo)
         }
         var outputData = Data()
-        let bufferSize = count
-        var decompressionIndex = 0
+        let end = endIndex
+        var decompressionIndex = startIndex
 
         let filter = try InputFilter(.decompress, using: algorithm) { (length: Int) -> Data? in
-            let rangeLength = Swift.min(length, bufferSize - decompressionIndex)
+            let rangeLength = Swift.max(0, Swift.min(length, end - decompressionIndex))
             let subdata = self.subdata(in: decompressionIndex ..< decompressionIndex + rangeLength)
             decompressionIndex += rangeLength
 
