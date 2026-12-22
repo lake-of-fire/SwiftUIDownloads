@@ -23,7 +23,7 @@ private struct DownloadFinalCompletionSourceChanged: LocalizedError {
     var errorDescription: String? { "The installed download changed before completion: \(url.lastPathComponent)" }
 }
 
-fileprivate struct ChecksumVerificationFileIdentity: Equatable, Sendable {
+struct ChecksumVerificationFileIdentity: Equatable, Sendable {
     let fileSize: UInt64
     let modificationTimeIntervalSince1970: TimeInterval
     let fileSystemNumber: UInt64?
@@ -102,7 +102,7 @@ private func sha1Checksum(for fileURL: URL) throws -> String {
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
-private func sha256Checksum(for fileURL: URL) throws -> String {
+func sha256Checksum(for fileURL: URL) throws -> String {
     let fileHandle = try FileHandle(forReadingFrom: fileURL)
     defer { try? fileHandle.close() }
 
@@ -1091,7 +1091,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         )
     }
 
-    fileprivate func ensureVerifiedChecksum(
+    func ensureVerifiedChecksum(
         of candidateURL: URL
     ) throws -> ChecksumVerificationFileIdentity {
         let initialAttributes = try localFileAttributes(at: candidateURL)
@@ -1135,7 +1135,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         }
     }
 
-    fileprivate func recordVerifiedLocalDestinationChecksum(
+    func recordVerifiedLocalDestinationChecksum(
         identity: ChecksumVerificationFileIdentity,
         checkingCancellation: Bool = true
     ) throws {
@@ -1527,6 +1527,69 @@ final class DownloadDirectoryURLCache: @unchecked Sendable {
         guard let raw = getenv(name), raw[0] != 0 else { return nil }
         return String(cString: raw)
     }
+
+    enum TestAppGroupResolutionError: Error, Equatable {
+        case symlinkNotAllowed(String)
+        case notADirectory(String)
+        case invalidPID
+    }
+
+    static func resolveTestAppGroupPath(
+        rawPath: String?,
+        perPIDEnabled: Bool,
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+        fileManager: FileManager = .default
+    ) throws -> String? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        guard perPIDEnabled else { return rawPath }
+        guard pid > 0 else { throw TestAppGroupResolutionError.invalidPID }
+
+        let baseURL = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+        if let attributes = try? fileManager.attributesOfItem(atPath: baseURL.path) {
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink {
+                throw TestAppGroupResolutionError.symlinkNotAllowed(baseURL.path)
+            }
+            guard type == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(baseURL.path)
+            }
+        } else {
+            try fileManager.createDirectory(at: baseURL, withIntermediateDirectories: true)
+            let attributes = try fileManager.attributesOfItem(atPath: baseURL.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(baseURL.path)
+            }
+        }
+
+        let resolvedBase = baseURL.resolvingSymlinksInPath().standardizedFileURL
+        let pidComponent = "pid-\(pid)"
+        let pidURL = resolvedBase.appendingPathComponent(pidComponent, isDirectory: true)
+
+        if let attributes = try? fileManager.attributesOfItem(atPath: pidURL.path) {
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink {
+                throw TestAppGroupResolutionError.symlinkNotAllowed(pidURL.path)
+            }
+            guard type == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(pidURL.path)
+            }
+        } else {
+            do {
+                try fileManager.createDirectory(at: pidURL, withIntermediateDirectories: false)
+            } catch {
+                guard let attributes = try? fileManager.attributesOfItem(atPath: pidURL.path),
+                      attributes[.type] as? FileAttributeType == .typeDirectory else {
+                    throw error
+                }
+            }
+        }
+
+        let resolvedPID = pidURL.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedPID == resolvedBase.appendingPathComponent(pidComponent).standardizedFileURL else {
+            throw TestAppGroupResolutionError.symlinkNotAllowed(pidURL.path)
+        }
+        return resolvedPID.path
+    }
 #endif
 
     func resolvedURL(for directory: DownloadDirectory) -> URL {
@@ -1549,7 +1612,19 @@ final class DownloadDirectoryURLCache: @unchecked Sendable {
         let configuredRoot = Self.envValue("JVIDS_MANABI_DATA_ROOT")
         // Opting out of XCTest's container must also bypass the test plan's
         // explicit app-group path so the injected provider owns resolution.
-        let testAppGroupPath = usesXCTestAppGroupOverride ? Self.envValue("MANABI_TEST_APP_GROUP_DIR") : nil
+        let testAppGroupPath: String?
+        if usesXCTestAppGroupOverride {
+            do {
+                testAppGroupPath = try Self.resolveTestAppGroupPath(
+                    rawPath: Self.envValue("MANABI_TEST_APP_GROUP_DIR"),
+                    perPIDEnabled: Self.envValue("MANABI_TEST_APP_GROUP_PER_PID") == "1"
+                )
+            } catch {
+                preconditionFailure("Invalid MANABI_TEST_APP_GROUP_DIR per-PID directory: \(error)")
+            }
+        } else {
+            testAppGroupPath = nil
+        }
         let key = Key(
             directory: directory,
             configuredRoot: configuredRoot,
