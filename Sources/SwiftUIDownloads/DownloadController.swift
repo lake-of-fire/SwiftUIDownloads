@@ -23,7 +23,7 @@ private struct DownloadFinalCompletionSourceChanged: LocalizedError {
     var errorDescription: String? { "The installed download changed before completion: \(url.lastPathComponent)" }
 }
 
-fileprivate struct ChecksumVerificationFileIdentity: Equatable, Sendable {
+struct ChecksumVerificationFileIdentity: Equatable, Sendable {
     let fileSize: UInt64
     let modificationTimeIntervalSince1970: TimeInterval
     let fileSystemNumber: UInt64?
@@ -102,7 +102,7 @@ private func sha1Checksum(for fileURL: URL) throws -> String {
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
-private func sha256Checksum(for fileURL: URL) throws -> String {
+func sha256Checksum(for fileURL: URL) throws -> String {
     let fileHandle = try FileHandle(forReadingFrom: fileURL)
     defer { try? fileHandle.close() }
 
@@ -1041,7 +1041,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         )
     }
 
-    fileprivate func ensureVerifiedChecksum(
+    func ensureVerifiedChecksum(
         of candidateURL: URL
     ) throws -> ChecksumVerificationFileIdentity {
         let initialAttributes = try FileManager.default.attributesOfItem(
@@ -1078,7 +1078,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         }
     }
 
-    fileprivate func recordVerifiedLocalDestinationChecksum(
+    func recordVerifiedLocalDestinationChecksum(
         identity: ChecksumVerificationFileIdentity,
         checkingCancellation: Bool = true
     ) throws {
@@ -1424,9 +1424,299 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
     }
 }
 
-public enum DownloadDirectory {
-    // TODO: Cache destinations
-    
+final class DownloadDirectoryURLCache: @unchecked Sendable {
+    static let shared = DownloadDirectoryURLCache()
+
+    struct Key: Hashable {
+        let directory: DownloadDirectory
+        let configuredRoot: String?
+        let testAppGroupPath: String?
+    }
+
+    private let lock = NSLock()
+    private let appGroupContainerURLProvider: @Sendable (String) -> URL?
+#if DEBUG
+    private let usesXCTestAppGroupOverride: Bool
+#endif
+    private var resolvedURLs = [Key: URL]()
+    private var appGroupContainerURLs = [String: URL]()
+    private var documentsBaseURL: URL?
+    private var appSupportBaseURL: URL?
+
+    init(
+        appGroupContainerURLProvider: @escaping @Sendable (String) -> URL? = {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        },
+        usesXCTestAppGroupOverride: Bool = true
+    ) {
+        self.appGroupContainerURLProvider = appGroupContainerURLProvider
+#if DEBUG
+        self.usesXCTestAppGroupOverride = usesXCTestAppGroupOverride
+#endif
+    }
+
+#if DEBUG
+    static let hasIsolatedUITestLaunchArg: Bool = ProcessInfo.processInfo.arguments.contains("--ui-test-isolated-data-root")
+    static let isRunningXCTest: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        || NSClassFromString("XCTestCase") != nil
+        || NSClassFromString("XCTest.XCTestCase") != nil
+
+    @inline(__always)
+    static func envValue(_ name: UnsafePointer<CChar>) -> String? {
+        guard let raw = getenv(name), raw[0] != 0 else { return nil }
+        return String(cString: raw)
+    }
+
+    enum TestAppGroupResolutionError: Error, Equatable {
+        case symlinkNotAllowed(String)
+        case notADirectory(String)
+        case invalidPID
+    }
+
+    static func resolveTestAppGroupPath(
+        rawPath: String?,
+        perPIDEnabled: Bool,
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+        fileManager: FileManager = .default
+    ) throws -> String? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        guard perPIDEnabled else { return rawPath }
+        guard pid > 0 else { throw TestAppGroupResolutionError.invalidPID }
+
+        let baseURL = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+        if let attributes = try? fileManager.attributesOfItem(atPath: baseURL.path) {
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink {
+                throw TestAppGroupResolutionError.symlinkNotAllowed(baseURL.path)
+            }
+            guard type == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(baseURL.path)
+            }
+        } else {
+            try fileManager.createDirectory(at: baseURL, withIntermediateDirectories: true)
+            let attributes = try fileManager.attributesOfItem(atPath: baseURL.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(baseURL.path)
+            }
+        }
+
+        let resolvedBase = baseURL.resolvingSymlinksInPath().standardizedFileURL
+        let pidComponent = "pid-\(pid)"
+        let pidURL = resolvedBase.appendingPathComponent(pidComponent, isDirectory: true)
+
+        if let attributes = try? fileManager.attributesOfItem(atPath: pidURL.path) {
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink {
+                throw TestAppGroupResolutionError.symlinkNotAllowed(pidURL.path)
+            }
+            guard type == .typeDirectory else {
+                throw TestAppGroupResolutionError.notADirectory(pidURL.path)
+            }
+        } else {
+            do {
+                try fileManager.createDirectory(at: pidURL, withIntermediateDirectories: false)
+            } catch {
+                guard let attributes = try? fileManager.attributesOfItem(atPath: pidURL.path),
+                      attributes[.type] as? FileAttributeType == .typeDirectory else {
+                    throw error
+                }
+            }
+        }
+
+        let resolvedPID = pidURL.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedPID == resolvedBase.appendingPathComponent(pidComponent).standardizedFileURL else {
+            throw TestAppGroupResolutionError.symlinkNotAllowed(pidURL.path)
+        }
+        return resolvedPID.path
+    }
+#endif
+
+    func resolvedURL(for directory: DownloadDirectory) -> URL {
+#if DEBUG
+        if Self.hasIsolatedUITestLaunchArg {
+            do {
+                if let isolatedURL = try directory.isolatedUITestDirectoryURL(
+                    arguments: ProcessInfo.processInfo.arguments,
+                    environment: ProcessInfo.processInfo.environment,
+                    temporaryDirectory: FileManager.default.temporaryDirectory
+                ) {
+                    return isolatedURL
+                }
+            } catch {
+                // A malformed isolated launch must never fall through to the
+                // developer's shared download data or a stale test override.
+                preconditionFailure("Invalid isolated UI-test download identity: \(error)")
+            }
+        }
+        let configuredRoot = Self.envValue("JVIDS_MANABI_DATA_ROOT")
+        // Opting out of XCTest's container must also bypass the test plan's
+        // explicit app-group path so the injected provider owns resolution.
+        let testAppGroupPath: String?
+        if usesXCTestAppGroupOverride {
+            do {
+                testAppGroupPath = try Self.resolveTestAppGroupPath(
+                    rawPath: Self.envValue("MANABI_TEST_APP_GROUP_DIR"),
+                    perPIDEnabled: Self.envValue("MANABI_TEST_APP_GROUP_PER_PID") == "1"
+                )
+            } catch {
+                preconditionFailure("Invalid MANABI_TEST_APP_GROUP_DIR per-PID directory: \(error)")
+            }
+        } else {
+            testAppGroupPath = nil
+        }
+        let key = Key(
+            directory: directory,
+            configuredRoot: configuredRoot,
+            testAppGroupPath: testAppGroupPath
+        )
+#else
+        let key = Key(
+            directory: directory,
+            configuredRoot: nil,
+            testAppGroupPath: nil
+        )
+#endif
+        lock.lock()
+        if let cached = resolvedURLs[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let (url, shouldCache) = computeURL(
+            for: directory,
+            configuredRoot: key.configuredRoot,
+            testAppGroupPath: key.testAppGroupPath
+        )
+        if shouldCache {
+            lock.lock()
+            if resolvedURLs.count >= 128 {
+                resolvedURLs.removeAll(keepingCapacity: true)
+            }
+            resolvedURLs[key] = url
+            lock.unlock()
+        }
+        return url
+    }
+
+    private func fallbackUserDomainContainerURL(
+        for searchPath: FileManager.SearchPathDirectory
+    ) -> URL {
+        lock.lock()
+        if searchPath == .documentDirectory, let cached = documentsBaseURL {
+            lock.unlock()
+            return cached
+        }
+        if searchPath == .applicationSupportDirectory, let cached = appSupportBaseURL {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = FileManager.default.urls(for: searchPath, in: .userDomainMask).first!
+        lock.lock()
+        if searchPath == .documentDirectory {
+            documentsBaseURL = resolved
+        } else if searchPath == .applicationSupportDirectory {
+            appSupportBaseURL = resolved
+        }
+        lock.unlock()
+        return resolved
+    }
+
+    private func baseContainerURL(
+        searchPath: FileManager.SearchPathDirectory,
+        groupIdentifier: String?,
+        testAppGroupPath: String?
+    ) -> (url: URL, cacheable: Bool) {
+#if DEBUG
+        if groupIdentifier != nil {
+            if let testAppGroupPath, !testAppGroupPath.isEmpty {
+                return (URL(fileURLWithPath: testAppGroupPath, isDirectory: true), true)
+            }
+            if Self.isRunningXCTest && usesXCTestAppGroupOverride {
+                return (DownloadDirectory.defaultProcessScopedTestAppGroupURL, true)
+            }
+        }
+#endif
+        if let groupIdentifier {
+            lock.lock()
+            let cachedContainer = appGroupContainerURLs[groupIdentifier]
+            lock.unlock()
+            if let cachedContainer {
+                return (cachedContainer, true)
+            }
+            if let resolved = appGroupContainerURLProvider(groupIdentifier) {
+                lock.lock()
+                appGroupContainerURLs[groupIdentifier] = resolved
+                lock.unlock()
+                return (resolved, true)
+            }
+            return (fallbackUserDomainContainerURL(for: searchPath), false)
+        }
+        return (fallbackUserDomainContainerURL(for: searchPath), true)
+    }
+
+    private func computeURL(
+        for directory: DownloadDirectory,
+        configuredRoot: String?,
+        testAppGroupPath: String?
+    ) -> (url: URL, cacheable: Bool) {
+#if DEBUG
+        if let configuredRoot, !configuredRoot.isEmpty {
+            var url = URL(fileURLWithPath: configuredRoot, isDirectory: true)
+            switch directory {
+            case .documents(let parentDirectoryName, let subdirectoryName, _),
+                 .appSupport(let parentDirectoryName, let subdirectoryName, _):
+                if let parentDirectoryName {
+                    url.appendPathComponent(parentDirectoryName, isDirectory: true)
+                }
+                if let subdirectoryName {
+                    url.appendPathComponent(subdirectoryName, isDirectory: true)
+                }
+            }
+            return (url, true)
+        }
+#endif
+        switch directory {
+        case .documents(
+            let parentDirectoryName,
+            let subdirectoryName,
+            let groupIdentifier
+        ):
+            let (containerURL, cacheable) = baseContainerURL(
+                searchPath: .documentDirectory,
+                groupIdentifier: groupIdentifier,
+                testAppGroupPath: testAppGroupPath
+            )
+            var url = containerURL.appendingPathComponent("swiftui-downloads", isDirectory: true)
+            if let parentDirectoryName {
+                url = containerURL.appendingPathComponent(parentDirectoryName, isDirectory: true)
+            }
+            if let subdirectoryName {
+                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
+            }
+            return (url, cacheable)
+
+        case .appSupport(let parentDirectoryName, let subdirectoryName, let groupIdentifier):
+            let (containerURL, cacheable) = baseContainerURL(
+                searchPath: .applicationSupportDirectory,
+                groupIdentifier: groupIdentifier,
+                testAppGroupPath: testAppGroupPath
+            )
+            var url = containerURL
+            if let parentDirectoryName {
+                url = url.appendingPathComponent(parentDirectoryName, isDirectory: true)
+            }
+            if let subdirectoryName {
+                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
+            }
+            return (url, cacheable)
+        }
+    }
+}
+
+public enum DownloadDirectory: Hashable, Sendable {
     case documents(
         parentDirectoryName: String?,
         subdirectoryName: String? = nil,

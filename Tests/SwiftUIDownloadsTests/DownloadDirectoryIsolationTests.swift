@@ -80,5 +80,81 @@ final class DownloadDirectoryIsolationTests: XCTestCase {
         let personal = DownloadDirectory.documents(parentDirectoryName: nil, groupIdentifier: nil)
         XCTAssertNil(try resolve(personal))
     }
+
+    func testPerPIDAppGroupScopingIsolatesWritableSubdirectoryAndPreservesBase() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("per-pid-app-group-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        // When MANABI_TEST_APP_GROUP_PER_PID is unset, preserve identical single-directory behavior.
+        let single = try DownloadDirectoryURLCache.resolveTestAppGroupPath(
+            rawPath: base.path,
+            perPIDEnabled: false,
+            pid: 4242
+        )
+        XCTAssertEqual(single, base.path)
+
+        // When enabled, isolate writable storage under <base>/pid-<pid>.
+        let perPID = try DownloadDirectoryURLCache.resolveTestAppGroupPath(
+            rawPath: base.path,
+            perPIDEnabled: true,
+            pid: 4242
+        )
+        let resolvedBase = base.resolvingSymlinksInPath().standardizedFileURL
+        XCTAssertEqual(perPID, resolvedBase.appendingPathComponent("pid-4242").path)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(perPID), isDirectory: &isDir))
+        XCTAssertTrue(isDir.boolValue)
+
+        // Different PIDs get distinct subdirectories under the same base.
+        let otherPID = try DownloadDirectoryURLCache.resolveTestAppGroupPath(
+            rawPath: base.path,
+            perPIDEnabled: true,
+            pid: 4243
+        )
+        XCTAssertNotEqual(perPID, otherPID)
+        XCTAssertEqual(otherPID, resolvedBase.appendingPathComponent("pid-4243").path)
+    }
+
+    func testPerPIDAppGroupScopingRejectsSymlinks() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("per-pid-symlink-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let realTarget = root.appendingPathComponent("real-target", isDirectory: true)
+        let baseDir = root.appendingPathComponent("base", isDirectory: true)
+        let symlinkBase = root.appendingPathComponent("symlink-base", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkBase, withDestinationURL: realTarget)
+
+        XCTAssertThrowsError(
+            try DownloadDirectoryURLCache.resolveTestAppGroupPath(
+                rawPath: symlinkBase.path,
+                perPIDEnabled: true,
+                pid: 9001
+            )
+        ) { error in
+            guard case DownloadDirectoryURLCache.TestAppGroupResolutionError.symlinkNotAllowed = error else {
+                XCTFail("Expected symlinkNotAllowed, got \(error)")
+                return
+            }
+        }
+
+        let symlinkPID = baseDir.appendingPathComponent("pid-9002", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkPID, withDestinationURL: realTarget)
+        XCTAssertThrowsError(
+            try DownloadDirectoryURLCache.resolveTestAppGroupPath(
+                rawPath: baseDir.path,
+                perPIDEnabled: true,
+                pid: 9002
+            )
+        ) { error in
+            guard case DownloadDirectoryURLCache.TestAppGroupResolutionError.symlinkNotAllowed = error else {
+                XCTFail("Expected symlinkNotAllowed, got \(error)")
+                return
+            }
+        }
+    }
 }
 #endif
