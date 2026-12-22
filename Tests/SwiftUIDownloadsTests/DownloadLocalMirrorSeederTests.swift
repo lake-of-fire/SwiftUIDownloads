@@ -259,5 +259,217 @@ final class DownloadLocalMirrorSeederTests: XCTestCase {
         let stagedURL = try XCTUnwrap(staged)
         XCTAssertEqual(try Data(contentsOf: stagedURL), payload)
     }
+
+    func testVerifiedWriteThroughCachesAtomicallyAndSeedsSubsequentLaunchWithoutNetwork() async throws {
+        let root = try makeTempRoot()
+        let mirrorDir = root.appendingPathComponent("mirror", isDirectory: true)
+        let firstLaunchDestDir = root.appendingPathComponent("launch1-dest", isDirectory: true)
+        let secondLaunchDestDir = root.appendingPathComponent("launch2-dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: firstLaunchDestDir, withIntermediateDirectories: true)
+
+        let payload = Data("verified-search-sqlite-payload-\(UUID().uuidString)".utf8)
+        let expectedSHA1 = sha1Hex(payload)
+        let firstDestFile = firstLaunchDestDir.appendingPathComponent("dictionaries-search-v17.sqlite")
+        try payload.write(to: firstDestFile)
+
+        let firstDownload = Downloadable(
+            url: URL(string: "https://example.invalid/dictionaries-search-v17.sqlite.xz")!,
+            name: "Dictionary Search Data",
+            localDestination: firstDestFile,
+            localDestinationChecksum: expectedSHA1
+        )
+
+        // Launch #1 write-through populates mirrorDir atomically.
+        let firstCacheOutcome = DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+            for: firstDownload,
+            arguments: eligibleArguments,
+            environment: eligibleEnvironment(),
+            mirrorDirectory: mirrorDir
+        )
+        XCTAssertEqual(firstCacheOutcome, .cached)
+        let cachedMirrorFile = mirrorDir.appendingPathComponent("dictionaries-search-v17.sqlite")
+        XCTAssertEqual(try Data(contentsOf: cachedMirrorFile), payload)
+        let mirrorEntries = try FileManager.default.contentsOfDirectory(atPath: mirrorDir.path)
+        XCTAssertEqual(mirrorEntries, ["dictionaries-search-v17.sqlite"])
+
+        // Repeat write-through detects already verified mirror file without rewriting.
+        let repeatCacheOutcome = DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+            for: firstDownload,
+            arguments: eligibleArguments,
+            environment: eligibleEnvironment(),
+            mirrorDirectory: mirrorDir
+        )
+        XCTAssertEqual(repeatCacheOutcome, .alreadyCached)
+
+        // Launch #2 into a brand-new isolated destination seeds locally and skips network transfer.
+        let secondDestFile = secondLaunchDestDir.appendingPathComponent("dictionaries-search-v17.sqlite")
+        let secondDownload = Downloadable(
+            url: URL(string: "https://example.invalid/dictionaries-search-v17.sqlite.xz")!,
+            name: "Dictionary Search Data",
+            localDestination: secondDestFile,
+            localDestinationChecksum: expectedSHA1
+        )
+        let seedOutcomes = DownloadableLocalMirrorSeeder.seedIfEligible(
+            downloadables: [secondDownload],
+            arguments: eligibleArguments,
+            environment: eligibleEnvironment(),
+            mirrorDirectories: [mirrorDir]
+        )
+        XCTAssertEqual(seedOutcomes["dictionaries-search-v17.sqlite"], .seeded)
+        XCTAssertEqual(try Data(contentsOf: secondDestFile), payload)
+        XCTAssertTrue(secondDownload.hasVerifiedLocalDestinationChecksumMarker())
+
+        let controller = DownloadController(
+            session: URLSession(configuration: .ephemeral),
+            attemptExecutor: { _, _ in
+                XCTFail("Network transfer should not run after write-through seeding")
+                throw URLError(.notConnectedToInternet)
+            }
+        )
+        await controller.ensureDownloaded(download: secondDownload)
+        let finished = await MainActor.run { secondDownload.isFinishedProcessing && !secondDownload.isFailed }
+        XCTAssertTrue(finished)
+    }
+
+    func testWriteThroughRejectsChecksumMismatchSymlinksUnpinnedAndIneligibleLaunches() throws {
+        let root = try makeTempRoot()
+        let mirrorDir = root.appendingPathComponent("mirror", isDirectory: true)
+        let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+        let destDir = root.appendingPathComponent("dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let payload = Data("verified-prefix-tries-payload".utf8)
+        let validSHA1 = sha1Hex(payload)
+        let filename = "lookup-prefix-tries-v15-v3.tar"
+
+        // 1. Mismatched checksum source is rejected without mutating mirrorDir.
+        let destFile = destDir.appendingPathComponent(filename)
+        try Data("corrupted-bytes".utf8).write(to: destFile)
+        let checksumPinnedDownload = Downloadable(
+            url: URL(string: "https://example.invalid/\(filename).br")!,
+            name: "Dictionary Prefix Tries",
+            localDestination: destFile,
+            localDestinationChecksum: validSHA1
+        )
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .rejected
+        )
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: mirrorDir.path).isEmpty)
+
+        // 2. Unpinned download (no checksum) is skipped.
+        try payload.write(to: destFile)
+        let unpinnedDownload = Downloadable(
+            url: URL(string: "https://example.invalid/\(filename).br")!,
+            name: "Unpinned Asset",
+            localDestination: destFile,
+            localDestinationChecksum: nil
+        )
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: unpinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .skippedNoExpectedChecksum
+        )
+
+        // 3. Ineligible launches (opt-out / screenshot / non-isolated) bypass write-through.
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: [
+                    "MANABI_UI_TEST_DATA_ROOT_RUN_ID": runID,
+                    DownloadableLocalMirrorSeeder.disableEnvironmentKey: "1",
+                ],
+                mirrorDirectory: mirrorDir
+            ),
+            .skippedIneligible
+        )
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments + ["--screenshots"],
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .skippedIneligible
+        )
+
+        // 4. Symlinked source file is rejected via O_NOFOLLOW.
+        let outsideSource = outsideDir.appendingPathComponent("real-\(filename)")
+        try payload.write(to: outsideSource)
+        try FileManager.default.removeItem(at: destFile)
+        try FileManager.default.createSymbolicLink(at: destFile, withDestinationURL: outsideSource)
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .rejected
+        )
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: mirrorDir.path).isEmpty)
+
+        // Restore regular verified source file for destination-symlink checks.
+        try FileManager.default.removeItem(at: destFile)
+        try payload.write(to: destFile)
+
+        // 5. Symlinked destination file in mirrorDir is rejected without touching target.
+        let outsideVictim = outsideDir.appendingPathComponent("victim.txt")
+        let victimSentinel = Data("do-not-overwrite".utf8)
+        try victimSentinel.write(to: outsideVictim)
+        let mirrorSymlink = mirrorDir.appendingPathComponent(filename)
+        try FileManager.default.createSymbolicLink(at: mirrorSymlink, withDestinationURL: outsideVictim)
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .rejected
+        )
+        XCTAssertEqual(try Data(contentsOf: outsideVictim), victimSentinel)
+
+        // 6. Symlinked mirror directory is rejected.
+        let symlinkMirrorDir = root.appendingPathComponent("symlink-mirror-write", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkMirrorDir, withDestinationURL: outsideDir)
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: symlinkMirrorDir
+            ),
+            .rejected
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outsideDir.appendingPathComponent(filename).path))
+
+        // 7. Stale regular file in mirrorDir is atomically replaced with fresh verified bytes.
+        try FileManager.default.removeItem(at: mirrorSymlink)
+        try Data("stale-old-version".utf8).write(to: mirrorSymlink)
+        XCTAssertEqual(
+            DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                for: checksumPinnedDownload,
+                arguments: eligibleArguments,
+                environment: eligibleEnvironment(),
+                mirrorDirectory: mirrorDir
+            ),
+            .cached
+        )
+        XCTAssertEqual(try Data(contentsOf: mirrorSymlink), payload)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mirrorDir.path), [filename])
+    }
 }
 #endif
