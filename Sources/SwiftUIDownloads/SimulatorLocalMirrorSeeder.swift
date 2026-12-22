@@ -1,4 +1,7 @@
 #if DEBUG
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 /// Fail-safe, checksum-verified local host mirror seeder for isolated UI-test
@@ -14,6 +17,15 @@ public enum DownloadableLocalMirrorSeeder {
         case skippedNoExpectedChecksum
         case skippedMirrorUnavailable
         case rejectedMirror
+    }
+
+    public enum CacheOutcome: Equatable, Sendable {
+        case cached
+        case alreadyCached
+        case skippedIneligible
+        case skippedNoExpectedChecksum
+        case skippedMirrorUnavailable
+        case rejected
     }
 
     public static func isEligibleForLocalMirrorSeeding(
@@ -207,6 +219,121 @@ public enum DownloadableLocalMirrorSeeder {
             }
         }
         return nil
+    }
+
+    /// Atomically writes a production-verified `Downloadable` artifact into the
+    /// local host mirror directory when running under an eligible isolated
+    /// UI-test launch. Never weakens checksum verification, refuses symlinks at
+    /// both source and mirror endpoints via `O_NOFOLLOW`, and never mutates the
+    /// mirror directory unless the staged copy passes exact checksum checks.
+    @discardableResult
+    public static func cacheVerifiedArtifactIfEligible(
+        for download: Downloadable,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        mirrorDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> CacheOutcome {
+        guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
+            return .skippedIneligible
+        }
+        guard let expectedChecksum = download.localDestinationChecksum,
+              !expectedChecksum.isEmpty else {
+            return .skippedNoExpectedChecksum
+        }
+        let sourceURL = download.localDestination
+        let filename = sourceURL.lastPathComponent
+        guard !filename.isEmpty,
+              !filename.contains("/"),
+              filename != ".",
+              filename != ".." else {
+            return .rejected
+        }
+        guard let targetMirrorDir = mirrorDirectory
+            ?? defaultHostDictionaryMirrorDirectories(environment: environment).first else {
+            return .skippedMirrorUnavailable
+        }
+        guard let safeMirrorDir = ensureNonSymlinkDirectory(
+            targetMirrorDir,
+            fileManager: fileManager
+        ) else {
+            return .rejected
+        }
+        let mirrorFileURL = safeMirrorDir.appendingPathComponent(filename, isDirectory: false)
+#if canImport(Darwin)
+        var existingStat = stat()
+        if lstat(mirrorFileURL.path, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFREG else {
+                return .rejected
+            }
+            if existingStat.st_size > 0,
+               (try? download.ensureVerifiedChecksum(of: mirrorFileURL)) != nil {
+                return .alreadyCached
+            }
+        }
+
+        let sourceFD = open(sourceURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard sourceFD >= 0 else {
+            return .rejected
+        }
+        defer { close(sourceFD) }
+
+        var sourceStat = stat()
+        guard fstat(sourceFD, &sourceStat) == 0,
+              (sourceStat.st_mode & S_IFMT) == S_IFREG,
+              sourceStat.st_size > 0 else {
+            return .rejected
+        }
+
+        let stagedURL = safeMirrorDir.appendingPathComponent(
+            ".\(filename).mirror-write.\(UUID().uuidString)",
+            isDirectory: false
+        )
+        let stagedFD = open(
+            stagedURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o644
+        )
+        guard stagedFD >= 0 else {
+            return .rejected
+        }
+        var stagedFDOpen = true
+        defer {
+            if stagedFDOpen {
+                close(stagedFD)
+            }
+            if fileManager.fileExists(atPath: stagedURL.path) {
+                try? fileManager.removeItem(at: stagedURL)
+            }
+        }
+
+        guard fcopyfile(sourceFD, stagedFD, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
+            return .rejected
+        }
+        guard close(stagedFD) == 0 else {
+            stagedFDOpen = false
+            return .rejected
+        }
+        stagedFDOpen = false
+
+        do {
+            _ = try download.ensureVerifiedChecksum(of: stagedURL)
+        } catch {
+            return .rejected
+        }
+
+        var destBeforeRename = stat()
+        if lstat(mirrorFileURL.path, &destBeforeRename) == 0,
+           (destBeforeRename.st_mode & S_IFMT) != S_IFREG {
+            return .rejected
+        }
+        guard rename(stagedURL.path, mirrorFileURL.path) == 0 else {
+            return .rejected
+        }
+        return .cached
+#else
+        return .skippedMirrorUnavailable
+#endif
     }
 
     private static func seedSingleDownloadable(

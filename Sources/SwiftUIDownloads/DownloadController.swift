@@ -4605,6 +4605,18 @@ extension DownloadController {
             ] = nil
             checksumRedownloadAttempted.remove(download.id)
             clearDownloadStatusObservers(forDownloadID: download.id)
+#if DEBUG && targetEnvironment(simulator)
+            if recordSuccessfulDownload,
+               download.localDestinationChecksum != nil,
+               (download as? ImportableDownloadable)?.deleteAfterImport != true,
+               DownloadableLocalMirrorSeeder.isEligibleForLocalMirrorSeeding() {
+                await Task.detached(priority: .utility) {
+                    _ = DownloadableLocalMirrorSeeder.cacheVerifiedArtifactIfEligible(
+                        for: download
+                    )
+                }.value
+            }
+#endif
         } catch {
             if error is DownloadMetadataPersistenceError {
                 completionMetadataRetryDownloadIDs.insert(download.id)
