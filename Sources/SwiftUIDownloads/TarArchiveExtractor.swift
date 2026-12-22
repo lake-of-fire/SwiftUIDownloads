@@ -40,7 +40,7 @@ public enum TarArchiveExtractor {
                     return value
                 }
                 .joined(separator: "/")
-            guard let relativePath = sanitizedRelativePath(fullName) else {
+            guard let sanitizedPath = sanitizedRelativePath(fullName) else {
                 throw TarArchiveExtractorError.pathTraversalDetected
             }
 
@@ -48,19 +48,43 @@ public enum TarArchiveExtractor {
             let typeflag = header[156]
             let isDirectory = typeflag == 53
             let isRegularFile = typeflag == 0 || typeflag == 48
-            let outputURL = destinationURL.appendingPathComponent(relativePath, isDirectory: isDirectory)
 
-            if isDirectory {
-                try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
-            } else if isRegularFile {
-                let parentURL = outputURL.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
-                FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-                let output = try FileHandle(forWritingTo: outputURL)
-                defer { try? output.close() }
-                try copyExactly(size, from: input, to: output)
-            } else {
-                try skipExactly(size, from: input)
+            switch sanitizedPath {
+            case .rootDirectory:
+                if isDirectory {
+                    try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+                    if size > 0 {
+                        try skipExactly(size, from: input)
+                    }
+                } else if isRegularFile {
+                    throw TarArchiveExtractorError.pathTraversalDetected
+                } else if size > 0 {
+                    try skipExactly(size, from: input)
+                }
+            case .relative(let relativePath):
+                let outputURL = destinationURL.appendingPathComponent(relativePath, isDirectory: isDirectory)
+                if isDirectory {
+                    try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                    if size > 0 {
+                        try skipExactly(size, from: input)
+                    }
+                } else if isRegularFile {
+                    let parentURL = outputURL.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+                    let fileManager = FileManager.default
+                    if let attributes = try? fileManager.attributesOfItem(atPath: outputURL.path),
+                       attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                        try fileManager.removeItem(at: outputURL)
+                    }
+                    guard fileManager.createFile(atPath: outputURL.path, contents: nil) else {
+                        throw TarArchiveExtractorError.invalidArchive
+                    }
+                    let output = try FileHandle(forWritingTo: outputURL)
+                    defer { try? output.close() }
+                    try copyExactly(size, from: input, to: output)
+                } else {
+                    try skipExactly(size, from: input)
+                }
             }
 
             let padding = paddingByteCount(forPayloadSize: size)
@@ -125,25 +149,24 @@ public enum TarArchiveExtractor {
         }
     }
 
+    private enum SanitizedTarPath {
+        case rootDirectory
+        case relative(String)
+    }
+
     private static func parseString(_ header: Data, offset: Int, length: Int) -> String? {
-        let slice = header.subdata(in: offset..<(offset + length))
-        guard let raw = String(bytes: slice, encoding: .ascii) else { return nil }
-        return raw.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false)
-            .first
-            .map(String.init)
+        let slice = header[offset..<(offset + length)]
+        let end = slice.firstIndex(of: 0) ?? slice.endIndex
+        return String(bytes: slice[..<end], encoding: .utf8)
     }
 
     private static func parseOctal(_ header: Data, offset: Int, length: Int) throws -> Int {
-        let slice = header.subdata(in: offset..<(offset + length))
-        guard let raw = String(bytes: slice, encoding: .ascii) else {
+        let slice = header[offset..<(offset + length)]
+        let end = slice.firstIndex(of: 0) ?? slice.endIndex
+        guard let raw = String(bytes: slice[..<end], encoding: .ascii) else {
             throw TarArchiveExtractorError.invalidArchive
         }
-        let upToNul = raw.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false)
-            .first
-            .map(String.init) ?? raw
-        let trimmed = upToNul.trimmingCharacters(
-            in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
-        )
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return 0
         }
@@ -155,7 +178,7 @@ public enum TarArchiveExtractor {
         return parsed
     }
 
-    private static func sanitizedRelativePath(_ path: String) -> String? {
+    private static func sanitizedRelativePath(_ path: String) -> SanitizedTarPath? {
         let normalized = path.replacingOccurrences(of: "\\", with: "/")
         guard !normalized.isEmpty, !normalized.hasPrefix("/") else { return nil }
 
@@ -170,7 +193,9 @@ public enum TarArchiveExtractor {
             sanitizedComponents.append(String(component))
         }
 
-        guard !sanitizedComponents.isEmpty else { return nil }
-        return sanitizedComponents.joined(separator: "/")
+        if sanitizedComponents.isEmpty {
+            return .rootDirectory
+        }
+        return .relative(sanitizedComponents.joined(separator: "/"))
     }
 }
