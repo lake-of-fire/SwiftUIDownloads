@@ -1,0 +1,359 @@
+#if DEBUG
+import Foundation
+
+/// Fail-safe, checksum-verified local host mirror seeder for isolated UI-test
+/// runs on iOS Simulator. Never compiled into Release builds, never active for
+/// screenshot runs, and never weakens production checksum verification.
+public enum DownloadableLocalMirrorSeeder {
+    public static let disableEnvironmentKey = "MANABI_UI_TEST_DISABLE_LOCAL_DICTIONARY_MIRROR"
+
+    public enum SeedOutcome: Equatable, Sendable {
+        case seeded
+        case alreadyInstalled
+        case skippedIneligible
+        case skippedNoExpectedChecksum
+        case skippedMirrorUnavailable
+        case rejectedMirror
+    }
+
+    public static func isEligibleForLocalMirrorSeeding(
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard arguments.contains("--ui-test-isolated-data-root") else { return false }
+        guard let runID = environment["MANABI_UI_TEST_DATA_ROOT_RUN_ID"],
+              let parsed = UUID(uuidString: runID),
+              parsed.uuidString.lowercased() == runID else {
+            return false
+        }
+        if arguments.contains("--screenshots")
+            || arguments.contains("--screenshots-prepare-dataset") {
+            return false
+        }
+        if let capture = environment["MANABI_SCREENSHOT_CAPTURE"], !capture.isEmpty {
+            return false
+        }
+        if let screenshotRunID = environment["MANABI_SCREENSHOT_RUN_ID"], !screenshotRunID.isEmpty {
+            return false
+        }
+        if environment[disableEnvironmentKey] == "1" {
+            return false
+        }
+        return true
+    }
+
+    public static func defaultHostDictionaryMirrorDirectories(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [URL] {
+        guard let hostHome = environment["SIMULATOR_HOST_HOME"],
+              hostHome.hasPrefix("/") else {
+            return []
+        }
+        let appSupport = URL(fileURLWithPath: hostHome, isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+        return [
+            appSupport.appendingPathComponent("ManabiDictionaryTestMirrors", isDirectory: true),
+        ]
+    }
+
+    public static func defaultHostMeCabMirrorDirectories(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [URL] {
+        guard let hostHome = environment["SIMULATOR_HOST_HOME"],
+              hostHome.hasPrefix("/") else {
+            return []
+        }
+        let appSupport = URL(fileURLWithPath: hostHome, isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+        return [
+            appSupport.appendingPathComponent("ManabiDictionaryTestMirrors", isDirectory: true),
+            appSupport.appendingPathComponent("io.manabi.ManabiReader", isDirectory: true),
+            appSupport.appendingPathComponent("ManabiMeCab", isDirectory: true),
+        ]
+    }
+
+    /// Seeds checksum-pinned `Downloadable` assets from local host mirrors when
+    /// running under an eligible isolated UI-test launch. Any missing mirror,
+    /// symlink, or checksum mismatch silently falls back to normal network
+    /// downloading without touching `localDestination`.
+    @discardableResult
+    public static func seedIfEligible(
+        downloadables: [Downloadable],
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        mirrorDirectories: [URL]? = nil,
+        fileManager: FileManager = .default
+    ) -> [String: SeedOutcome] {
+        guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
+            return Dictionary(
+                uniqueKeysWithValues: downloadables.map {
+                    ($0.localDestination.lastPathComponent, .skippedIneligible)
+                }
+            )
+        }
+        let resolvedMirrorDirs = mirrorDirectories
+            ?? defaultHostDictionaryMirrorDirectories(environment: environment)
+        guard !resolvedMirrorDirs.isEmpty else {
+            return Dictionary(
+                uniqueKeysWithValues: downloadables.map {
+                    ($0.localDestination.lastPathComponent, .skippedMirrorUnavailable)
+                }
+            )
+        }
+
+        let lock = NSLock()
+        var outcomes: [String: SeedOutcome] = [:]
+        outcomes.reserveCapacity(downloadables.count)
+
+        if downloadables.count > 1 && fileManager === FileManager.default {
+            DispatchQueue.concurrentPerform(iterations: downloadables.count) { index in
+                let download = downloadables[index]
+                let outcome = seedSingleDownloadable(
+                    download,
+                    mirrorDirectories: resolvedMirrorDirs,
+                    fileManager: FileManager()
+                )
+                lock.lock()
+                outcomes[download.localDestination.lastPathComponent] = outcome
+                lock.unlock()
+            }
+        } else {
+            for download in downloadables {
+                outcomes[download.localDestination.lastPathComponent] = seedSingleDownloadable(
+                    download,
+                    mirrorDirectories: resolvedMirrorDirs,
+                    fileManager: fileManager
+                )
+            }
+        }
+        return outcomes
+    }
+
+    /// Copies a regular non-symlink host mirror file into `destinationDirectory`,
+    /// verifies its exact SHA-256 digest, and atomically moves it into place.
+    /// Returns the destination file URL on success, or `nil` on any rejection
+    /// or mismatch (leaving destination untouched).
+    @discardableResult
+    public static func stageVerifiedSHA256MirrorFile(
+        filename: String,
+        expectedSHA256: String,
+        destinationDirectory: URL,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        mirrorDirectories: [URL]? = nil,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
+            return nil
+        }
+        let normalizedExpected = expectedSHA256.lowercased()
+        guard normalizedExpected.utf8.count == 64 else { return nil }
+        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else {
+            return nil
+        }
+
+        let resolvedMirrorDirs = mirrorDirectories
+            ?? defaultHostMeCabMirrorDirectories(environment: environment)
+        guard !resolvedMirrorDirs.isEmpty else { return nil }
+
+        guard let safeDestinationDir = ensureNonSymlinkDirectory(
+            destinationDirectory,
+            fileManager: fileManager
+        ) else {
+            return nil
+        }
+        let destinationURL = safeDestinationDir.appendingPathComponent(filename, isDirectory: false)
+        if let existingAttrs = try? fileManager.attributesOfItem(atPath: destinationURL.path) {
+            if existingAttrs[.type] as? FileAttributeType == .typeRegular,
+               let actual = try? sha256Checksum(for: destinationURL),
+               actual.lowercased() == normalizedExpected {
+                return destinationURL
+            }
+            return nil
+        }
+
+        for mirrorDir in resolvedMirrorDirs {
+            guard let candidateURL = validatedRegularMirrorCandidate(
+                filename: filename,
+                in: mirrorDir,
+                fileManager: fileManager
+            ) else {
+                continue
+            }
+            let stagedURL = safeDestinationDir.appendingPathComponent(
+                ".\(filename).mirror-stage.\(UUID().uuidString)",
+                isDirectory: false
+            )
+            defer {
+                if fileManager.fileExists(atPath: stagedURL.path) {
+                    try? fileManager.removeItem(at: stagedURL)
+                }
+            }
+            do {
+                try fileManager.copyItem(at: candidateURL, to: stagedURL)
+                let actual = try sha256Checksum(for: stagedURL)
+                guard actual.lowercased() == normalizedExpected else {
+                    continue
+                }
+                guard (try? fileManager.attributesOfItem(atPath: destinationURL.path)) == nil else {
+                    return nil
+                }
+                try fileManager.moveItem(at: stagedURL, to: destinationURL)
+                return destinationURL
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func seedSingleDownloadable(
+        _ download: Downloadable,
+        mirrorDirectories: [URL],
+        fileManager: FileManager
+    ) -> SeedOutcome {
+        guard let expectedChecksum = download.localDestinationChecksum,
+              !expectedChecksum.isEmpty else {
+            return .skippedNoExpectedChecksum
+        }
+        let destinationURL = download.localDestination
+        if (try? fileManager.attributesOfItem(atPath: destinationURL.path)) != nil {
+            return .alreadyInstalled
+        }
+        let filename = destinationURL.lastPathComponent
+        var sawAnyCandidate = false
+        var sawRejection = false
+
+        guard let safeDestinationDir = ensureNonSymlinkDirectory(
+            destinationURL.deletingLastPathComponent(),
+            fileManager: fileManager
+        ) else {
+            return .rejectedMirror
+        }
+        let safeDestinationURL = safeDestinationDir.appendingPathComponent(filename, isDirectory: false)
+
+        for mirrorDir in mirrorDirectories {
+            let rawCandidate = mirrorDir.appendingPathComponent(filename, isDirectory: false)
+            if (try? fileManager.attributesOfItem(atPath: rawCandidate.path)) != nil {
+                sawAnyCandidate = true
+            }
+            guard let candidateURL = validatedRegularMirrorCandidate(
+                filename: filename,
+                in: mirrorDir,
+                fileManager: fileManager
+            ) else {
+                if sawAnyCandidate {
+                    sawRejection = true
+                }
+                continue
+            }
+            let stagedURL = safeDestinationDir.appendingPathComponent(
+                ".\(filename).mirror-stage.\(UUID().uuidString)",
+                isDirectory: false
+            )
+            defer {
+                if fileManager.fileExists(atPath: stagedURL.path) {
+                    try? fileManager.removeItem(at: stagedURL)
+                }
+            }
+            do {
+                try fileManager.copyItem(at: candidateURL, to: stagedURL)
+                let verifiedIdentity = try download.ensureVerifiedChecksum(of: stagedURL)
+                guard (try? fileManager.attributesOfItem(atPath: safeDestinationURL.path)) == nil else {
+                    return .alreadyInstalled
+                }
+                try fileManager.moveItem(at: stagedURL, to: safeDestinationURL)
+                try? download.recordVerifiedLocalDestinationChecksum(
+                    identity: verifiedIdentity,
+                    checkingCancellation: false
+                )
+                return .seeded
+            } catch {
+                sawRejection = true
+                continue
+            }
+        }
+
+        return sawRejection ? .rejectedMirror : .skippedMirrorUnavailable
+    }
+
+    private static func ensureNonSymlinkDirectory(
+        _ directoryURL: URL,
+        fileManager: FileManager
+    ) -> URL? {
+        let normalized = directoryURL.standardizedFileURL
+        if let attrs = try? fileManager.attributesOfItem(atPath: normalized.path) {
+            guard attrs[.type] as? FileAttributeType == .typeDirectory else {
+                return nil
+            }
+            return normalized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        do {
+            try fileManager.createDirectory(at: normalized, withIntermediateDirectories: true)
+            let attrs = try fileManager.attributesOfItem(atPath: normalized.path)
+            guard attrs[.type] as? FileAttributeType == .typeDirectory else {
+                return nil
+            }
+            return normalized.resolvingSymlinksInPath().standardizedFileURL
+        } catch {
+            return nil
+        }
+    }
+
+    private static func validatedRegularMirrorCandidate(
+        filename: String,
+        in mirrorDirectory: URL,
+        fileManager: FileManager
+    ) -> URL? {
+        guard !filename.isEmpty,
+              !filename.contains("/"),
+              filename != ".",
+              filename != ".." else {
+            return nil
+        }
+        let normalizedMirrorDir = mirrorDirectory.standardizedFileURL
+        guard let dirAttrs = try? fileManager.attributesOfItem(atPath: normalizedMirrorDir.path),
+              dirAttrs[.type] as? FileAttributeType == .typeDirectory else {
+            return nil
+        }
+        let resolvedMirrorDir = normalizedMirrorDir.resolvingSymlinksInPath().standardizedFileURL
+        let candidateURL = resolvedMirrorDir.appendingPathComponent(filename, isDirectory: false)
+        guard let candidateAttrs = try? fileManager.attributesOfItem(atPath: candidateURL.path),
+              candidateAttrs[.type] as? FileAttributeType == .typeRegular,
+              let fileSize = (candidateAttrs[.size] as? NSNumber)?.uint64Value,
+              fileSize > 0 else {
+            return nil
+        }
+        let resolvedCandidate = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+        let expectedResolved = resolvedMirrorDir
+            .appendingPathComponent(filename, isDirectory: false)
+            .standardizedFileURL
+        guard resolvedCandidate == expectedResolved else {
+            return nil
+        }
+        return resolvedCandidate
+    }
+}
+
+#if targetEnvironment(simulator)
+public extension DownloadableLocalMirrorSeeder {
+    /// Convenience entry point invoked on iOS Simulator startup for isolated UI
+    /// tests. Always a no-op outside `DEBUG && targetEnvironment(simulator)` or
+    /// when eligibility checks fail.
+    @discardableResult
+    static func seedSimulatorIsolatedDataRootIfEligible(
+        downloadables: [Downloadable],
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: SeedOutcome] {
+        seedIfEligible(
+            downloadables: downloadables,
+            arguments: arguments,
+            environment: environment
+        )
+    }
+}
+#endif
+#endif
