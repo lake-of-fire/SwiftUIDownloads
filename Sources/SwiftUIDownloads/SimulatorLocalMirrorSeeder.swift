@@ -19,6 +19,16 @@ public enum DownloadableLocalMirrorSeeder {
         case rejectedMirror
     }
 
+    public struct SeedResult: Equatable, Sendable {
+        public let outcome: SeedOutcome
+        public let verifiedSourceURL: URL?
+
+        public init(outcome: SeedOutcome, verifiedSourceURL: URL? = nil) {
+            self.outcome = outcome
+            self.verifiedSourceURL = verifiedSourceURL
+        }
+    }
+
     public enum CacheOutcome: Equatable, Sendable {
         case cached
         case alreadyCached
@@ -98,10 +108,31 @@ public enum DownloadableLocalMirrorSeeder {
         mirrorDirectories: [URL]? = nil,
         fileManager: FileManager = .default
     ) -> [String: SeedOutcome] {
+        seedIfEligibleWithVerifiedSources(
+            downloadables: downloadables,
+            arguments: arguments,
+            environment: environment,
+            mirrorDirectories: mirrorDirectories,
+            fileManager: fileManager
+        ).mapValues(\.outcome)
+    }
+
+    /// Seeds checksum-pinned `Downloadable` assets from local host mirrors when
+    /// running under an eligible isolated UI-test launch, returning both each
+    /// outcome and the actual canonical mirror source `URL` that passed
+    /// checksum verification (only populated when `outcome == .seeded`).
+    @discardableResult
+    public static func seedIfEligibleWithVerifiedSources(
+        downloadables: [Downloadable],
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        mirrorDirectories: [URL]? = nil,
+        fileManager: FileManager = .default
+    ) -> [String: SeedResult] {
         guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
             return Dictionary(
                 uniqueKeysWithValues: downloadables.map {
-                    ($0.localDestination.lastPathComponent, .skippedIneligible)
+                    ($0.localDestination.lastPathComponent, SeedResult(outcome: .skippedIneligible))
                 }
             )
         }
@@ -110,37 +141,37 @@ public enum DownloadableLocalMirrorSeeder {
         guard !resolvedMirrorDirs.isEmpty else {
             return Dictionary(
                 uniqueKeysWithValues: downloadables.map {
-                    ($0.localDestination.lastPathComponent, .skippedMirrorUnavailable)
+                    ($0.localDestination.lastPathComponent, SeedResult(outcome: .skippedMirrorUnavailable))
                 }
             )
         }
 
         let lock = NSLock()
-        var outcomes: [String: SeedOutcome] = [:]
-        outcomes.reserveCapacity(downloadables.count)
+        var results: [String: SeedResult] = [:]
+        results.reserveCapacity(downloadables.count)
 
         if downloadables.count > 1 && fileManager === FileManager.default {
             DispatchQueue.concurrentPerform(iterations: downloadables.count) { index in
                 let download = downloadables[index]
-                let outcome = seedSingleDownloadable(
+                let result = seedSingleDownloadable(
                     download,
                     mirrorDirectories: resolvedMirrorDirs,
                     fileManager: FileManager()
                 )
                 lock.lock()
-                outcomes[download.localDestination.lastPathComponent] = outcome
+                results[download.localDestination.lastPathComponent] = result
                 lock.unlock()
             }
         } else {
             for download in downloadables {
-                outcomes[download.localDestination.lastPathComponent] = seedSingleDownloadable(
+                results[download.localDestination.lastPathComponent] = seedSingleDownloadable(
                     download,
                     mirrorDirectories: resolvedMirrorDirs,
                     fileManager: fileManager
                 )
             }
         }
-        return outcomes
+        return results
     }
 
     /// Copies a regular non-symlink host mirror file into `destinationDirectory`,
@@ -344,14 +375,14 @@ public enum DownloadableLocalMirrorSeeder {
         _ download: Downloadable,
         mirrorDirectories: [URL],
         fileManager: FileManager
-    ) -> SeedOutcome {
+    ) -> SeedResult {
         guard let expectedChecksum = download.localDestinationChecksum,
               !expectedChecksum.isEmpty else {
-            return .skippedNoExpectedChecksum
+            return SeedResult(outcome: .skippedNoExpectedChecksum)
         }
         let destinationURL = download.localDestination
         if (try? fileManager.attributesOfItem(atPath: destinationURL.path)) != nil {
-            return .alreadyInstalled
+            return SeedResult(outcome: .alreadyInstalled)
         }
         let filename = destinationURL.lastPathComponent
         var sawAnyCandidate = false
@@ -361,7 +392,7 @@ public enum DownloadableLocalMirrorSeeder {
             destinationURL.deletingLastPathComponent(),
             fileManager: fileManager
         ) else {
-            return .rejectedMirror
+            return SeedResult(outcome: .rejectedMirror)
         }
         let safeDestinationURL = safeDestinationDir.appendingPathComponent(filename, isDirectory: false)
 
@@ -393,21 +424,21 @@ public enum DownloadableLocalMirrorSeeder {
                 try fileManager.copyItem(at: candidateURL, to: stagedURL)
                 let verifiedIdentity = try download.ensureVerifiedChecksum(of: stagedURL)
                 guard (try? fileManager.attributesOfItem(atPath: safeDestinationURL.path)) == nil else {
-                    return .alreadyInstalled
+                    return SeedResult(outcome: .alreadyInstalled)
                 }
                 try fileManager.moveItem(at: stagedURL, to: safeDestinationURL)
                 try? download.recordVerifiedLocalDestinationChecksum(
                     identity: verifiedIdentity,
                     checkingCancellation: false
                 )
-                return .seeded
+                return SeedResult(outcome: .seeded, verifiedSourceURL: candidateURL)
             } catch {
                 sawRejection = true
                 continue
             }
         }
 
-        return sawRejection ? .rejectedMirror : .skippedMirrorUnavailable
+        return SeedResult(outcome: sawRejection ? .rejectedMirror : .skippedMirrorUnavailable)
     }
 
     private static func ensureNonSymlinkDirectory(
@@ -480,6 +511,22 @@ public extension DownloadableLocalMirrorSeeder {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: SeedOutcome] {
         seedIfEligible(
+            downloadables: downloadables,
+            arguments: arguments,
+            environment: environment
+        )
+    }
+
+    /// Convenience entry point invoked on iOS Simulator startup for isolated UI
+    /// tests that also reports the actual canonical mirror source `URL` that
+    /// passed checksum verification for each seeded asset.
+    @discardableResult
+    static func seedSimulatorIsolatedDataRootIfEligibleWithVerifiedSources(
+        downloadables: [Downloadable],
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: SeedResult] {
+        seedIfEligibleWithVerifiedSources(
             downloadables: downloadables,
             arguments: arguments,
             environment: environment
