@@ -260,6 +260,34 @@ final class DownloadLocalMirrorSeederTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: stagedURL), payload)
     }
 
+    func testSHA256MirrorReportsOnlyTheVerifiedSourceAndNeverAnExistingDestination() throws {
+        let root = try makeTempRoot()
+        let first = root.appendingPathComponent("first", isDirectory: true)
+        let second = root.appendingPathComponent("second", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        for directory in [first, second] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let filename = "dictionary.tar"
+        let payload = Data("good".utf8)
+        try Data("junk".utf8).write(to: first.appendingPathComponent(filename))
+        try payload.write(to: second.appendingPathComponent(filename))
+        var verified: [URL] = []
+        func stage() throws -> URL {
+            try XCTUnwrap(DownloadableLocalMirrorSeeder.stageVerifiedSHA256MirrorFile(
+                filename: filename, expectedSHA256: sha256Hex(payload), destinationDirectory: destination,
+                arguments: eligibleArguments, environment: eligibleEnvironment(), mirrorDirectories: [first, second],
+                onVerifiedCopy: { verified.append($0) }
+            ))
+        }
+        let installed = try stage()
+        XCTAssertEqual(try Data(contentsOf: installed), payload)
+        XCTAssertEqual(verified, [second.resolvingSymlinksInPath().appendingPathComponent(filename)])
+        verified.removeAll()
+        XCTAssertEqual(try stage(), installed)
+        XCTAssertTrue(verified.isEmpty)
+    }
+
     func testVerifiedWriteThroughCachesAtomicallyAndSeedsSubsequentLaunchWithoutNetwork() async throws {
         let root = try makeTempRoot()
         let mirrorDir = root.appendingPathComponent("mirror", isDirectory: true)

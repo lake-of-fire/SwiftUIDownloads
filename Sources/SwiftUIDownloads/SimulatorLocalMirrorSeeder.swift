@@ -147,6 +147,8 @@ public enum DownloadableLocalMirrorSeeder {
     /// verifies its exact SHA-256 digest, and atomically moves it into place.
     /// Returns the destination file URL on success, or `nil` on any rejection
     /// or mismatch (leaving destination untouched).
+    /// Reports the actual source only when a verified copy is installed.
+    /// Revalidating an existing destination proves nothing about host files.
     @discardableResult
     public static func stageVerifiedSHA256MirrorFile(
         filename: String,
@@ -155,7 +157,8 @@ public enum DownloadableLocalMirrorSeeder {
         arguments: [String] = ProcessInfo.processInfo.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         mirrorDirectories: [URL]? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        onVerifiedCopy: (URL) -> Void = { _ in }
     ) -> URL? {
         guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
             return nil
@@ -213,6 +216,7 @@ public enum DownloadableLocalMirrorSeeder {
                     return nil
                 }
                 try fileManager.moveItem(at: stagedURL, to: destinationURL)
+                onVerifiedCopy(candidateURL)
                 return destinationURL
             } catch {
                 continue
