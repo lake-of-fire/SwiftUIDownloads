@@ -288,6 +288,61 @@ final class DownloadLocalMirrorSeederTests: XCTestCase {
         XCTAssertTrue(verified.isEmpty)
     }
 
+    func testSeedIfEligibleWithVerifiedSourcesReturnsSecondDirectoryWhenFirstHasSameSizeCorruptFile() throws {
+        let root = try makeTempRoot()
+        let firstDir = root.appendingPathComponent("mirror-first", isDirectory: true)
+        let secondDir = root.appendingPathComponent("mirror-second", isDirectory: true)
+        let destDir = root.appendingPathComponent("dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: firstDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secondDir, withIntermediateDirectories: true)
+
+        let filename = "jmdict-v15.realm"
+        let validPayload = Data("VALID-JMDICT-PAYLOAD-BYTES-0001".utf8)
+        let corruptSameSizePayload = Data("CORPT-JMDICT-PAYLOAD-BYTES-9999".utf8)
+        XCTAssertEqual(validPayload.count, corruptSameSizePayload.count)
+
+        let firstFile = firstDir.appendingPathComponent(filename)
+        let secondFile = secondDir.appendingPathComponent(filename)
+        try corruptSameSizePayload.write(to: firstFile)
+        try validPayload.write(to: secondFile)
+
+        let destinationFile = destDir.appendingPathComponent(filename)
+        let downloadable = Downloadable(
+            url: URL(string: "https://example.invalid/\(filename).xz")!,
+            name: "Japanese-English Dictionary (JMDict)",
+            localDestination: destinationFile,
+            localDestinationChecksum: sha1Hex(validPayload)
+        )
+
+        let results = DownloadableLocalMirrorSeeder.seedIfEligibleWithVerifiedSources(
+            downloadables: [downloadable],
+            arguments: eligibleArguments,
+            environment: eligibleEnvironment(),
+            mirrorDirectories: [firstDir, secondDir]
+        )
+        let result = try XCTUnwrap(results[filename])
+        let expectedCanonicalSecond = secondDir.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(filename, isDirectory: false)
+        let canonicalFirst = firstDir.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(filename, isDirectory: false)
+
+        XCTAssertEqual(result.outcome, .seeded)
+        XCTAssertEqual(result.verifiedSourceURL, expectedCanonicalSecond)
+        XCTAssertNotEqual(result.verifiedSourceURL, canonicalFirst)
+        XCTAssertEqual(try Data(contentsOf: destinationFile), validPayload)
+
+        // Repeat call on an already-installed destination must never report a host source.
+        let repeatResults = DownloadableLocalMirrorSeeder.seedIfEligibleWithVerifiedSources(
+            downloadables: [downloadable],
+            arguments: eligibleArguments,
+            environment: eligibleEnvironment(),
+            mirrorDirectories: [firstDir, secondDir]
+        )
+        let repeatResult = try XCTUnwrap(repeatResults[filename])
+        XCTAssertEqual(repeatResult.outcome, .alreadyInstalled)
+        XCTAssertNil(repeatResult.verifiedSourceURL)
+    }
+
     func testVerifiedWriteThroughCachesAtomicallyAndSeedsSubsequentLaunchWithoutNetwork() async throws {
         let root = try makeTempRoot()
         let mirrorDir = root.appendingPathComponent("mirror", isDirectory: true)
