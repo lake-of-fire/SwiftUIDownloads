@@ -1863,7 +1863,14 @@ public enum DownloadDirectory: Hashable, Sendable {
             || NSClassFromString("XCTestCase") != nil
             || NSClassFromString("XCTest.XCTestCase") != nil
         guard isRunningTests else { return nil }
-        return URL(fileURLWithPath: "/tmp/manabi-reader-test-app-group", isDirectory: true)
+        return Self.defaultProcessScopedTestAppGroupURL
+    }
+
+    fileprivate static var defaultProcessScopedTestAppGroupURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(
+            "manabi-reader-test-app-group-\(ProcessInfo.processInfo.processIdentifier)",
+            isDirectory: true
+        )
     }
 #endif
 }
