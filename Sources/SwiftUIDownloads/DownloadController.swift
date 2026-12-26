@@ -4745,6 +4745,7 @@ extension DownloadController {
             await MainActor.run { [weak self] in
                 if let importable = download as? ImportableDownloadable {
                     importable.lastImportError = error
+                    importable.importProgress = nil
                     importable.importStatusText = "Import failed"
                 }
                 self?.failedDownloads.insert(download)
@@ -4754,6 +4755,11 @@ extension DownloadController {
                 download.isActive = false
                 download.isFinishedDownloading = false
                 download.isFinishedProcessing = true
+                download.downloadProgress = .completed(
+                    destinationLocation: download.localDestination,
+                    etag: download.lastDownloadedETag,
+                    error: error
+                )
             }
             clearDownloadStatusObservers(forDownloadID: download.id)
         }

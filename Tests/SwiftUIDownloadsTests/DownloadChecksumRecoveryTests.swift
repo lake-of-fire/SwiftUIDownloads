@@ -2792,4 +2792,37 @@ final class DownloadChecksumRecoveryTests: XCTestCase {
         XCTAssertTrue(isComplete)
         XCTAssertTrue(download.hasVerifiedLocalDestinationChecksumMarker())
     }
+
+    func testNonImportableProcessingFailurePublishesFailureMessage() async throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftui-downloads-failure-msg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let destinationURL = tempDirectory.appendingPathComponent("payload.bin")
+        let download = Downloadable(
+            url: URL(string: "https://swiftui-downloads-checksum.test/corrupt.bin.br")!,
+            name: "Corrupt Brotli",
+            localDestination: destinationURL,
+            localDestinationChecksum: sha1Hex(Data("expected".utf8))
+        )
+        try Data("not-valid-brotli-bytes".utf8).write(to: download.compressedFileURL, options: .atomic)
+
+        let controller = DownloadController()
+        await controller.finishDownload(download)
+
+        let state = await MainActor.run { () -> (Bool, String?, [String]?, Bool) in
+            let hasCompletedError: Bool
+            if case .completed(_, _, let error) = download.downloadProgress, error != nil {
+                hasCompletedError = true
+            } else {
+                hasCompletedError = false
+            }
+            return (download.isFailed, download.failureMessage, controller.failureMessages, hasCompletedError)
+        }
+        XCTAssertTrue(state.0)
+        XCTAssertNotNil(state.1)
+        XCTAssertFalse(state.2?.isEmpty ?? true)
+        XCTAssertTrue(state.3)
+    }
 }
