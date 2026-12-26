@@ -1730,82 +1730,7 @@ public enum DownloadDirectory: Hashable, Sendable {
     )
     
     public var directoryURL: URL {
-#if DEBUG
-        do {
-            if let isolatedURL = try isolatedUITestDirectoryURL(
-                arguments: ProcessInfo.processInfo.arguments,
-                environment: ProcessInfo.processInfo.environment,
-                temporaryDirectory: FileManager.default.temporaryDirectory
-            ) {
-                return isolatedURL
-            }
-        } catch {
-            // A malformed isolated launch must never fall through to the
-            // developer's shared download data or a stale test override.
-            preconditionFailure("Invalid isolated UI-test download identity: \(error)")
-        }
-        if let configuredRoot = ProcessInfo.processInfo.environment["JVIDS_MANABI_DATA_ROOT"],
-           !configuredRoot.isEmpty {
-            var url = URL(fileURLWithPath: configuredRoot, isDirectory: true)
-            switch self {
-            case .documents(let parentDirectoryName, let subdirectoryName, _),
-                 .appSupport(let parentDirectoryName, let subdirectoryName, _):
-                if let parentDirectoryName {
-                    url.appendPathComponent(parentDirectoryName, isDirectory: true)
-                }
-                if let subdirectoryName {
-                    url.appendPathComponent(subdirectoryName, isDirectory: true)
-                }
-            }
-            return url
-        }
-#endif
-        switch self {
-        case .documents(
-            let parentDirectoryName,
-            let subdirectoryName,
-            let groupIdentifier
-        ):
-            var containerURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            if let groupIdentifier = groupIdentifier, let sharedContainerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) {
-                containerURL = sharedContainerURL
-            }
-#if DEBUG
-            if let testAppGroupURL = Self.testAppGroupURL(groupIdentifier: groupIdentifier) {
-                containerURL = testAppGroupURL
-            }
-#endif
-            var url = containerURL.appendingPathComponent("swiftui-downloads", isDirectory: true)
-            
-            if let parentDirectoryName {
-                url = containerURL.appendingPathComponent(parentDirectoryName, isDirectory: true)
-            }
-            
-            if let subdirectoryName {
-                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
-            }
-            
-            return url
-            
-        case .appSupport(let parentDirectoryName, let subdirectoryName, let groupIdentifier):
-            var containerURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            if let groupIdentifier = groupIdentifier, let sharedContainerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) {
-                containerURL = sharedContainerURL
-            }
-#if DEBUG
-            if let testAppGroupURL = Self.testAppGroupURL(groupIdentifier: groupIdentifier) {
-                containerURL = testAppGroupURL
-            }
-#endif
-            var url = containerURL
-            if let parentDirectoryName {
-                url = url.appendingPathComponent(parentDirectoryName, isDirectory: true)
-            }
-            if let subdirectoryName {
-                url = url.appendingPathComponent(subdirectoryName, isDirectory: true)
-            }
-            return url
-        }
+        DownloadDirectoryURLCache.shared.resolvedURL(for: self)
     }
 
 #if DEBUG
@@ -1851,19 +1776,6 @@ public enum DownloadDirectory: Hashable, Sendable {
             url.appendPathComponent(child, isDirectory: true)
         }
         return url
-    }
-
-    private static func testAppGroupURL(groupIdentifier: String?) -> URL? {
-        guard groupIdentifier != nil else { return nil }
-        if let testAppGroupPath = ProcessInfo.processInfo.environment["MANABI_TEST_APP_GROUP_DIR"],
-           !testAppGroupPath.isEmpty {
-            return URL(fileURLWithPath: testAppGroupPath, isDirectory: true)
-        }
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            || NSClassFromString("XCTestCase") != nil
-            || NSClassFromString("XCTest.XCTestCase") != nil
-        guard isRunningTests else { return nil }
-        return Self.defaultProcessScopedTestAppGroupURL
     }
 
     fileprivate static var defaultProcessScopedTestAppGroupURL: URL {
@@ -3082,7 +2994,13 @@ extension DownloadController {
         let inspection = await inspectLocalArtifact(for: download)
         if inspection.deferred && !importedWithoutRetainedSource { return }
         let hasProcessableLocalArtifact = inspection.processable
-        guard !Task.isCancelled, !(await isPausedForBackgrounding) else { return }
+        if Task.isCancelled {
+            if importedWithoutRetainedSource {
+                await markDownloadCancelled(download, error: CancellationError())
+            }
+            return
+        }
+        guard !(await isPausedForBackgrounding) else { return }
         if hasProcessableLocalArtifact || importedWithoutRetainedSource {
             if importedWithoutRetainedSource {
                 do {
