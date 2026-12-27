@@ -14,7 +14,7 @@ enum DownloadAttemptExecutionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .completedStateMissing(let url):
-            return "Download finished without a terminal state for \(url.absoluteString)"
+            return "Download finished without a terminal state" + downloadErrorLocationDescription(url)
         }
     }
 }
@@ -816,6 +816,7 @@ public extension DownloadController {
         let deferredRecord = deferredSilentUpdateTasks[download.id]
         let remoteChecks = remoteModificationTasks.values
             .filter { $0.key == download.id }.map(\.task)
+        interruptedSilentUpdates.remove(download.id)
         deferredRecord?.task.cancel()
         processingRecord?.task.cancel()
         recoveryRecord?.task.cancel()

@@ -875,10 +875,13 @@ public enum DownloadDirectory: Hashable, Sendable {
     }
 
     fileprivate static var defaultProcessScopedTestAppGroupURL: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent(
-            "manabi-reader-test-app-group-\(ProcessInfo.processInfo.processIdentifier)",
-            isDirectory: true
-        )
+        FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .appendingPathComponent(
+                "manabi-reader-test-app-group-\(ProcessInfo.processInfo.processIdentifier)",
+                isDirectory: true
+            )
     }
 #endif
 }

@@ -78,8 +78,9 @@ extension DownloadController {
         recordSuccessfulDownload: Bool = true,
         transferredFileURL: URL?,
         expectedDownloadAttemptID: UUID? = nil,
-        isSilentUpdate: Bool = false
+        replacing installedReceipt: InstalledArtifactReceipt? = nil
     ) async {
+        let isSilentUpdate = installedReceipt != nil
         if let expectedDownloadAttemptID,
            downloadAttemptIDs[download.id] != expectedDownloadAttemptID {
             discardTransferredFileURL(transferredFileURL, for: download)
@@ -132,11 +133,11 @@ extension DownloadController {
                 recordSuccessfulDownload: recordSuccessfulDownload,
                 transferredFileURL: transferredFileURL,
                 processingTaskID: processingTaskID,
-                isSilentUpdate: isSilentUpdate
+                replacing: installedReceipt
             )
         }
         processingTasks[download.id] = ProcessingTaskRecord(
-            id: processingTaskID, task: task, completion: completion
+            id: processingTaskID, task: task, completion: completion, isSilentUpdate: isSilentUpdate
         )
         await withTaskCancellationHandler(operation: {
             await task.value
@@ -353,6 +354,15 @@ extension DownloadController {
     }
 
     @DownloadActor
+    private func reportInspectionFailure(_ error: Error, for download: Downloadable) async {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+            await markDownloadCancelled(download, error: error)
+        } else {
+            await publishProcessingFailure(error, for: download, statusText: "Unable to inspect download")
+        }
+    }
+
+    @DownloadActor
     func finishDownloadBody(
         _ download: Downloadable,
         etag: String? = nil,
@@ -362,8 +372,9 @@ extension DownloadController {
         recordSuccessfulDownload: Bool,
         transferredFileURL: URL? = nil,
         processingTaskID: UUID,
-        isSilentUpdate: Bool = false
+        replacing installedReceipt: InstalledArtifactReceipt? = nil
     ) async {
+        let isSilentUpdate = installedReceipt != nil
         await download.waitForDownloadMetadata()
         if transferredFileURL != nil {
             // A transferred replacement owns a new completion result. Its
@@ -430,7 +441,9 @@ extension DownloadController {
                 let successfulMetadata = pendingInstalledArtifactReceipts[
                     receiptKey
                 ]?.successfulDownloadMetadata
-                await MainActor.run {
+                let retainedReceipt = completionReceipt
+                try await MainActor.run {
+                    try self.requireCompletionAdmission(download, requiringInstalledArtifact: retainedReceipt)
                     if let successfulMetadata {
                         download.lastDownloadedETag = successfulMetadata.etag
                         download.lastDownloaded = successfulMetadata.downloadedAt
@@ -482,6 +495,12 @@ extension DownloadController {
             }
             return download.installedArtifactReceiptValidationState()
         }()
+        // A cached archive is not evidence that the installed file is invalid.
+        // Exit before acquiring or cleaning up the archive on transient errors.
+        if case .transientError(let error) = initialReceiptValidation {
+            await reportInspectionFailure(error, for: download)
+            return
+        }
         let existingInstalledArtifactReceipt: InstalledArtifactReceipt? = {
             guard transferredFileURL == nil else { return nil }
             if let initialReceiptValidation {
@@ -501,69 +520,37 @@ extension DownloadController {
             } else {
                 true
             }
-            if importIsComplete,
-               !Task.isCancelled,
-               processingTasks[download.id]?.id == processingTaskID {
-                let receiptIdentity = ChecksumVerificationFileIdentity(
-                    fileSize: existingInstalledArtifactReceipt.byteCount,
-                    modificationTimeIntervalSince1970: existingInstalledArtifactReceipt.modificationTimeIntervalSince1970,
-                    fileSystemNumber: existingInstalledArtifactReceipt.fileSystemNumber,
-                    fileSystemFileNumber: existingInstalledArtifactReceipt.fileSystemFileNumber
-                )
-                var validatedFastPathReceipt = existingInstalledArtifactReceipt
-                let identityStillMatches: Bool
-                let revalidationError: Error?
-                if importable == nil {
-                    do {
-                        try download.requireFileIdentity(receiptIdentity, at: download.localDestination)
-                        identityStillMatches = true
-                        revalidationError = nil
-                    } catch let inspectionError as DownloadLocalFileInspectionError {
-                        identityStillMatches = false
-                        revalidationError = inspectionError
-                    } catch is CancellationError {
-                        identityStillMatches = false
-                        revalidationError = CancellationError()
-                    } catch {
-                        identityStillMatches = false
-                        revalidationError = nil
-                    }
-                } else {
-                    switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
-                    case .matched(let validatedReceipt):
-                        validatedFastPathReceipt = validatedReceipt
-                        identityStillMatches = true
-                        revalidationError = nil
-                    case .transientError(let underlyingError):
-                        identityStillMatches = false
-                        revalidationError = underlyingError is CancellationError
-                            ? underlyingError
-                            : DownloadLocalFileInspectionError(
-                                url: download.localDestination,
-                                underlyingError: underlyingError
-                            )
-                    case .missing, .mismatched:
-                        identityStillMatches = false
-                        revalidationError = nil
-                    }
-                }
-                if let revalidationError {
-                    if revalidationError is CancellationError {
-                        await markDownloadCancelled(download, error: revalidationError)
-                    } else {
-                        await publishProcessingFailure(
-                            revalidationError,
-                            for: download,
-                            statusText: "Unable to inspect download"
-                        )
-                    }
+            guard processingTasks[download.id]?.id == processingTaskID else { return }
+            guard !Task.isCancelled else {
+                await markDownloadCancelled(download)
+                return
+            }
+
+            // Only the importer suspended. For a plain download, the original
+            // receipt was just validated and a second full hash is unnecessary.
+            let validation = importable == nil
+                ? InstalledArtifactReceiptValidationResult.matched(existingInstalledArtifactReceipt)
+                : download.validateInstalledArtifact(existingInstalledArtifactReceipt)
+            switch validation {
+            case .transientError(let error):
+                await reportInspectionFailure(error, for: download)
+                return
+            case .missing, .mismatched:
+                // A missing derived import may recover from an existing archive.
+                // A completed import never owns a replacement that arrived while
+                // isImported() was suspended.
+                guard !importIsComplete, download.isCompressedDownload,
+                      FileManager.default.fileExists(atPath: download.compressedFileURL.path) else {
+                    await publishProcessingFailure(
+                        DownloadFinalCompletionSourceChanged(url: download.localDestination),
+                        for: download, statusText: "Download changed before completion"
+                    )
                     return
                 }
-                if identityStillMatches {
-                    let finalFastPathReceipt = validatedFastPathReceipt
-                    try? FileManager.default.removeItemIfPresent(
-                        at: download.compressedFileURL
-                    )
+                initialReceiptValidation = nil
+            case .matched(let finalFastPathReceipt):
+                try? FileManager.default.removeItemIfPresent(at: download.compressedFileURL)
+                if importIsComplete {
                     do {
                         if finalFastPathReceipt != existingInstalledArtifactReceipt {
                             try download.persistInstalledArtifactReceipt(finalFastPathReceipt)
@@ -595,46 +582,9 @@ extension DownloadController {
                     checksumRedownloadAttempted.remove(download.id)
                     return
                 }
-                // File identity no longer matches after suspension; discard stale validation.
+                // The importer must rerun on the retained source. Reinspect
+                // after the following actor hops before allowing that import.
                 initialReceiptValidation = nil
-            } else {
-                if importable != nil {
-                    // `importable.isImported()` suspended; require fresh validation below.
-                    initialReceiptValidation = nil
-                }
-                if Task.isCancelled || processingTasks[download.id]?.id != processingTaskID {
-                    if processingTasks[download.id]?.id == processingTaskID {
-                        await markDownloadCancelled(download)
-                    }
-                    return
-                }
-                if !importIsComplete {
-                    switch download.validateInstalledArtifact(existingInstalledArtifactReceipt) {
-                    case .matched:
-                        // A completed installed receipt supersedes any leftover transfer
-                        // archive, but the importer must rerun if its derived state is gone.
-                        try? FileManager.default.removeItemIfPresent(
-                            at: download.compressedFileURL
-                        )
-                    case .transientError(let underlyingError):
-                        if underlyingError is CancellationError {
-                            await markDownloadCancelled(download, error: underlyingError)
-                        } else {
-                            await publishProcessingFailure(
-                                DownloadLocalFileInspectionError(
-                                    url: download.localDestination,
-                                    underlyingError: underlyingError
-                                ),
-                                for: download,
-                                statusText: "Unable to inspect download"
-                            )
-                        }
-                        return
-                    case .missing, .mismatched:
-                        // Keep any `.br` archive so recovery can re-decompress it below.
-                        break
-                    }
-                }
             }
         }
         let transferredCompressedFileURL = transferredFileURL.flatMap { url in
@@ -688,14 +638,8 @@ extension DownloadController {
         var processingFileOwnership: (url: URL, identity: ChecksumVerificationFileIdentity)?
         do {
             try Task.checkCancellation()
-            if isSilentUpdate, transferredFileURL != nil {
-                await MainActor.run {
-                    download.downloadProgress = .completed(
-                        destinationLocation: download.localDestination,
-                        etag: etag,
-                        error: nil
-                    )
-                }
+            if let installedReceipt {
+                try download.requireInstalledIdentity(installedReceipt)
             }
             let alreadyFinished = await MainActor.run {
                 download.isFinishedProcessing && !download.isFailed
@@ -874,6 +818,9 @@ extension DownloadController {
                     // replaced the path during that publication await.
                     try Task.checkCancellation()
                     try download.requireFileIdentity(processingIdentity, at: processingFileURL)
+                    if let installedReceipt {
+                        try download.requireInstalledIdentity(installedReceipt)
+                    }
                     try await importable.importHandler(
                         processingFileURL,
                         progressHandler
@@ -908,6 +855,11 @@ extension DownloadController {
                     verifiedStagedIdentity,
                     at: stagedUncompressedFileURL
                 )
+                // The old destination may have changed during GET, decompression
+                // or import. A silent refresh owns only the installation it checked.
+                if let installedReceipt {
+                    try download.requireInstalledIdentity(installedReceipt)
+                }
                 // This synchronous block is the install linearization point.
                 // No suspension occurs between the last ownership check and
                 // replacement of the previously usable artifact.
@@ -1011,10 +963,13 @@ extension DownloadController {
             let successfulMetadata = pendingInstalledArtifactReceipts[
                 receiptKey
             ]?.successfulDownloadMetadata
-            await MainActor.run {
+            try await MainActor.run {
                 download.fileSize = UInt64(fileSize)
+                // File-size observers may cancel processing or replace the file synchronously.
+                try self.requireCompletionAdmission(download, requiringInstalledArtifact: completionReceipt)
 
-                // This timestamp is queued as the baseline for Last-Modified                // comparisons, so advance it only after the downloaded bytes
+                // This timestamp is queued as the baseline for Last-Modified
+                // comparisons, so advance it only after the downloaded bytes
                 // have decompressed, verified, and imported successfully. A
                 // failed replacement may deliberately preserve the prior
                 // usable destination and must not make that older artifact
@@ -1220,13 +1175,8 @@ extension DownloadController {
             await MainActor.run { [weak self] in
                 if let importable = download as? ImportableDownloadable {
                     importable.lastImportError = error
+                    importable.importProgress = nil
                     importable.importStatusText = "Import failed"
-                } else {
-                    download.downloadProgress = .completed(
-                        destinationLocation: download.localDestination,
-                        etag: download.lastDownloadedETag,
-                        error: error
-                    )
                 }
                 self?.failedDownloads.insert(download)
                 self?.activeDownloads.remove(download)
@@ -1236,6 +1186,11 @@ extension DownloadController {
                 download.isFinishedDownloading = false
                 download.isFinishedProcessing = true
                 download.isUpdatingInstalledArtifact = false
+                download.downloadProgress = .completed(
+                    destinationLocation: download.localDestination,
+                    etag: download.lastDownloadedETag,
+                    error: error
+                )
             }
             clearDownloadStatusObservers(forDownloadID: download.id)
         }
@@ -1268,36 +1223,27 @@ extension DownloadController {
     }
 
     @MainActor
-    func publishSuccessfulCompletion(
+    private func requireCompletionAdmission(
         _ download: Downloadable,
-        requiringInstalledArtifact receipt: InstalledArtifactReceipt? = nil
+        requiringInstalledArtifact receipt: InstalledArtifactReceipt?
     ) throws {
         // Every caller, including ordinary completion, can be cancelled while
         // waiting for MainActor. Admit success here, immediately before its
         // synchronous effects, so the existing processing owner settles rejection.
         try Task.checkCancellation()
         if let receipt {
-            let identity = ChecksumVerificationFileIdentity(
-                fileSize: receipt.byteCount,
-                modificationTimeIntervalSince1970: receipt.modificationTimeIntervalSince1970,
-                fileSystemNumber: receipt.fileSystemNumber,
-                fileSystemFileNumber: receipt.fileSystemFileNumber)
-            guard receipt.requestedSourceURL == standardizedArtifactSourceURL(download.url),
-                  receipt.destinationURL == download.localDestination.standardizedFileURL else {
-                throw DownloadFinalCompletionSourceChanged(url: download.localDestination)
-            }
-            do {
-                try download.requireFileIdentity(identity, at: receipt.destinationURL)
-            } catch let inspectionError as DownloadLocalFileInspectionError {
-                throw inspectionError
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw DownloadFinalCompletionSourceChanged(url: receipt.destinationURL)
-            }
+            try download.requireInstalledIdentity(receipt)
         }
         // A concurrent caller may cancel while the synchronous stat runs.
         try Task.checkCancellation()
+    }
+
+    @MainActor
+    func publishSuccessfulCompletion(
+        _ download: Downloadable,
+        requiringInstalledArtifact receipt: InstalledArtifactReceipt? = nil
+    ) throws {
+        try requireCompletionAdmission(download, requiringInstalledArtifact: receipt)
         var setsChanged = false
         if failedDownloads.contains(download) {
             failedDownloads.remove(download)
@@ -1379,15 +1325,26 @@ extension DownloadController {
         }
     }
 
+    private nonisolated func hasSameDownloadValidatorResource(_ lhs: URL, _ rhs: URL) -> Bool {
+        // The fragment never reaches the server. Keep the path, query and escapes
+        // exactly as reported for the effective resource.
+        lhs.absoluteString.utf8.prefix { $0 != 0x23 }
+            .elementsEqual(rhs.absoluteString.utf8.prefix { $0 != 0x23 })
+    }
+
     @DownloadActor
     func checkRemoteModification(
-        for download: Downloadable
+        for download: Downloadable,
+        importedWithoutRetainedSource: Bool = false
     ) async -> RemoteModificationCheckResult {
         guard !Task.isCancelled, !isPausedForBackgrounding else { return .unavailable }
         let generation = remoteModificationGeneration
         let id = UUID()
         let task = Task { @DownloadActor in
-            await self.performRemoteModificationCheck(for: download)
+            await self.performRemoteModificationCheck(
+                for: download,
+                importedWithoutRetainedSource: importedWithoutRetainedSource
+            )
         }
         remoteModificationTasks[id] = (download.id, task)
         defer { remoteModificationTasks[id] = nil }
@@ -1403,7 +1360,8 @@ extension DownloadController {
 
     @DownloadActor
     func performRemoteModificationCheck(
-        for download: Downloadable
+        for download: Downloadable,
+        importedWithoutRetainedSource: Bool
     ) async -> RemoteModificationCheckResult {
         await download.waitForDownloadMetadata()
         guard !Task.isCancelled, !isPausedForBackgrounding else { return .unavailable }
@@ -1412,7 +1370,8 @@ extension DownloadController {
         do {
             let (_, response) = try await session.data(for: request)
             guard let httpURLResponse = response as? HTTPURLResponse,
-                  httpURLResponse.statusCode == 200 else {
+                  httpURLResponse.statusCode == 200,
+                  let responseURL = httpURLResponse.url else {
                 return .unavailable
             }
 
@@ -1423,12 +1382,31 @@ extension DownloadController {
             let localModificationDate = (try? download.localDestination.resourceValues(
                 forKeys: [.contentModificationDateKey]
             ).contentModificationDate) ?? nil
-            let metadataBaseline = await MainActor.run {
-                download.lastModifiedAt ?? download.lastDownloaded
+            let (metadataBaseline, lastDownloadedETag) = await MainActor.run {
+                (download.lastModifiedAt ?? download.lastDownloaded, download.lastDownloadedETag)
             }
             let baseline = metadataBaseline ?? localModificationDate ?? Date(timeIntervalSince1970: 0)
-            let lastDownloadedETag = await MainActor.run {
-                download.lastDownloadedETag
+
+            // Validators belong to the effective resource that supplied the
+            // installed bytes, even when the original request URL stays fixed.
+            let requestedSourceURL = standardizedArtifactSourceURL(download.url)
+            let receipt = try download.metadataStore.installedArtifactReceipt(
+                sourceURL: download.url,
+                destinationURL: download.localDestination
+            )
+            if let receipt,
+               receipt.schemaVersion != InstalledArtifactReceipt.currentSchemaVersion
+                    || receipt.requestedSourceURL != requestedSourceURL
+                    || receipt.destinationURL != download.localDestination.standardizedFileURL {
+                return .available(modified: true, modifiedAt: nil, etag: nil)
+            }
+            // A verified import that deletes its source has no installed
+            // receipt. Keep its existing validator behavior when no scope survived.
+            if receipt != nil || !importedWithoutRetainedSource {
+                let installedResourceURL = receipt?.finalResponseURL ?? download.url
+                guard hasSameDownloadValidatorResource(responseURL, installedResourceURL) else {
+                    return .available(modified: true, modifiedAt: nil, etag: nil)
+                }
             }
 
             if let remoteModifiedAt, remoteModifiedAt > baseline {

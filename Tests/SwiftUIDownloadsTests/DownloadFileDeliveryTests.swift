@@ -9,6 +9,22 @@ final class DownloadFileDeliveryTests: XCTestCase {
     private let requestedURL = URL(string: "https://download.test/book")!
     private let finalURL = URL(string: "https://cdn.test/books/book.epub")!
 
+    func testDownloadErrorsOmitCredentialsQueryAndFragment() throws {
+        let url = try XCTUnwrap(URL(string: "https://user:secret@cdn.test/file?token=signed#private"))
+        let errors: [LocalizedError] = [
+            URLResourceDownloadHTTPError(statusCode: 403, url: url),
+            DownloadResponseAdmissionError.unexpectedPartialResponse(url),
+            URLResourceDownloadInstallError.completedWithoutDownloadedFile(url)
+        ]
+        for error in errors {
+            let message = try XCTUnwrap(error.errorDescription)
+            XCTAssertTrue(message.contains("https://cdn.test/file"))
+            for sensitive in ["user", "secret", "token", "signed", "private"] {
+                XCTAssertFalse(message.contains(sensitive))
+            }
+        }
+    }
+
     private func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

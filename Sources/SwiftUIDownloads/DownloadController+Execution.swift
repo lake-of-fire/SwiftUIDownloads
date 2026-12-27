@@ -458,7 +458,8 @@ extension DownloadController {
                 }
                 await performRemoteUpdateCheckAndUpdate(
                     for: download,
-                    runSilently: runSilently
+                    runSilently: runSilently,
+                    importedWithoutRetainedSource: importedWithoutRetainedSource
                 )
             }
             return true
@@ -488,7 +489,7 @@ extension DownloadController {
             etag: etag,
             remoteModifiedAt: remoteModifiedAt,
             updatesRemoteModifiedAt: updatesRemoteModifiedAt,
-            isSilentUpdate: false
+            replacing: nil
         )
     }
 
@@ -498,8 +499,9 @@ extension DownloadController {
         etag: String? = nil,
         remoteModifiedAt: Date? = nil,
         updatesRemoteModifiedAt: Bool = false,
-        isSilentUpdate: Bool
+        replacing installedReceipt: InstalledArtifactReceipt?
     ) async {
+        let isSilentUpdate = installedReceipt != nil
         guard !Task.isCancelled, !isPausedForBackgrounding else { return }
         switch await admit(download) {
         case .owner:
@@ -511,7 +513,7 @@ extension DownloadController {
                     etag: etag,
                     remoteModifiedAt: remoteModifiedAt,
                     updatesRemoteModifiedAt: updatesRemoteModifiedAt,
-                    isSilentUpdate: isSilentUpdate
+                    replacing: installedReceipt
                 )
             }
             return
@@ -581,7 +583,7 @@ extension DownloadController {
                     updatesRemoteModifiedAt: updatesRemoteModifiedAt,
                     transferredFileURL: transferResult.destinationLocation,
                     expectedDownloadAttemptID: downloadAttemptID,
-                    isSilentUpdate: isSilentUpdate
+                    replacing: installedReceipt
                 )
             }
         }
@@ -593,7 +595,8 @@ extension DownloadController {
             await task.value
         }, onCancel: {
             task.cancel()
-        })    }
+        })
+    }
 
     @DownloadActor
     func performDownload(
@@ -1215,6 +1218,7 @@ extension DownloadController {
     func performRemoteUpdateCheckAndUpdate(
         for download: Downloadable,
         runSilently: Bool,
+        importedWithoutRetainedSource: Bool = false,
         expectedDeferredTaskID: UUID? = nil
     ) async {
         guard !Task.isCancelled, !isPausedForBackgrounding else { return }
@@ -1222,7 +1226,19 @@ extension DownloadController {
            deferredSilentUpdateTasks[download.id]?.id != expectedDeferredTaskID {
             return
         }
-        switch await checkRemoteModification(for: download) {
+        // Capture the locally verified generation before HEAD can suspend.
+        let installedReceipt: InstalledArtifactReceipt?
+        if runSilently {
+            guard let receipt = try? download.metadataStore.installedArtifactReceipt(
+                sourceURL: download.url, destinationURL: download.localDestination
+            ) else { return }
+            installedReceipt = receipt
+        } else {
+            installedReceipt = nil
+        }
+        switch await checkRemoteModification(
+            for: download, importedWithoutRetainedSource: importedWithoutRetainedSource
+        ) {
         case let .available(modified, modifiedAt, etag):
             guard !Task.isCancelled, !isPausedForBackgrounding else { return }
             if let expectedDeferredTaskID {
@@ -1235,6 +1251,11 @@ extension DownloadController {
             }
             if !modified {
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    if let installedReceipt {
+                        do { try download.requireInstalledIdentity(installedReceipt) }
+                        catch { return }
+                    }
                     download.lastCheckedETagAt = Date()
                     // These values describe the installed artifact only
                     // when the server says that artifact is still current.
@@ -1251,21 +1272,18 @@ extension DownloadController {
             }
             if modified {
                 guard !Task.isCancelled, !isPausedForBackgrounding else { return }
-                let canRunSilently: Bool
-                if runSilently {
-                    canRunSilently = await MainActor.run {
+                if let installedReceipt {
+                    let ready = await MainActor.run {
                         download.isFinishedProcessing && !download.isFailed
                     }
-                } else {
-                    canRunSilently = false
-                }
-                if expectedDeferredTaskID != nil, !canRunSilently {
-                    return
+                    guard ready, !Task.isCancelled, !isPausedForBackgrounding else { return }
+                    do { try download.requireInstalledIdentity(installedReceipt) }
+                    catch { return }
                 }
                 await self.performManagedDownload(
                     download,
                     updatesRemoteModifiedAt: true,
-                    isSilentUpdate: canRunSilently
+                    replacing: installedReceipt
                 )
             }
         case .unavailable:
@@ -1296,6 +1314,25 @@ extension DownloadController {
 
     @DownloadActor
     func restoreInstalledStateAfterSilentUpdateFailure(_ download: Downloadable) async {
+        // A failed refresh is silent only while an installation still exists.
+        // An installed candidate awaiting metadata persistence has a newer
+        // receipt than the one in the durable store.
+        do {
+            let receipt = try pendingInstalledArtifactReceipts[download.id]?.receipt
+                ?? download.metadataStore.installedArtifactReceipt(
+                    sourceURL: download.url, destinationURL: download.localDestination
+                )
+            guard let receipt else {
+                throw DownloadFinalCompletionSourceChanged(url: download.localDestination)
+            }
+            try download.requireInstalledIdentity(receipt)
+        } catch let error as DownloadFinalCompletionSourceChanged {
+            await publishProcessingFailure(error, for: download, statusText: "Installed download changed")
+            return
+        } catch {
+            // Temporary read failures (including Data Protection) cannot
+            // establish that the installation disappeared.
+        }
         await MainActor.run { [weak self] in
             if let importable = download as? ImportableDownloadable {
                 importable.lastImportError = nil

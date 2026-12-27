@@ -448,7 +448,7 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         try requireFileIdentity(identity, at: localDestination)
         return InstalledArtifactReceipt(
             requestedSourceURL: standardizedArtifactSourceURL(url),
-            finalResponseURL: finalResponseURL.map(standardizedArtifactSourceURL),
+            finalResponseURL: finalResponseURL.map { $0.isFileURL ? $0.standardizedFileURL : $0 },
             destinationURL: localDestination.standardizedFileURL,
             sha256Digest: digest,
             byteCount: identity.fileSize,
@@ -601,6 +601,29 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
             at: candidateURL
         )
         return initialIdentity
+    }
+
+    // The receipt was verified when local processing finished. Recheck its
+    // physical file before committing work that suspended since then.
+    func requireInstalledIdentity(_ receipt: InstalledArtifactReceipt) throws {
+        let identity = ChecksumVerificationFileIdentity(
+            fileSize: receipt.byteCount,
+            modificationTimeIntervalSince1970: receipt.modificationTimeIntervalSince1970,
+            fileSystemNumber: receipt.fileSystemNumber,
+            fileSystemFileNumber: receipt.fileSystemFileNumber)
+        guard receipt.requestedSourceURL == standardizedArtifactSourceURL(url),
+              receipt.destinationURL == localDestination.standardizedFileURL else {
+            throw DownloadFinalCompletionSourceChanged(url: localDestination)
+        }
+        do {
+            try requireFileIdentity(identity, at: receipt.destinationURL)
+        } catch let inspectionError as DownloadLocalFileInspectionError {
+            throw inspectionError
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw DownloadFinalCompletionSourceChanged(url: receipt.destinationURL)
+        }
     }
 
     func requireFileIdentity(
@@ -835,11 +858,9 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
                           self.downloadObservationIsCurrent(
                             observationGeneration
                           ) else { return }
-                    if isSilentUpdate,
-                       case .completed(_, _, let error) = progress,
-                       error != nil {
-                        return
-                    }
+                    // Transfer completion identifies a staging file. Only the
+                    // processing owner may expose the installed result.
+                    if case .completed = progress { return }
                     downloadProgress = progress
                     switch progress {
                     case .downloading(let progress):
