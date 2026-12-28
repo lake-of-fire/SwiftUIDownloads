@@ -62,16 +62,29 @@ public enum TarArchiveExtractor {
                     try skipExactly(size, from: input)
                 }
             case .relative(let relativePath):
+                let fileManager = FileManager.default
+                try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+                let canonicalDestination = destinationURL.resolvingSymlinksInPath().standardizedFileURL
+                let canonicalPrefix = canonicalDestination.path.hasSuffix("/")
+                    ? canonicalDestination.path
+                    : canonicalDestination.path + "/"
+                try validateNoSymlinkedAncestors(
+                    relativePath: relativePath,
+                    under: destinationURL,
+                    canonicalDestination: canonicalDestination,
+                    canonicalPrefix: canonicalPrefix,
+                    isDirectory: isDirectory,
+                    fileManager: fileManager
+                )
                 let outputURL = destinationURL.appendingPathComponent(relativePath, isDirectory: isDirectory)
                 if isDirectory {
-                    try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                    try fileManager.createDirectory(at: outputURL, withIntermediateDirectories: true)
                     if size > 0 {
                         try skipExactly(size, from: input)
                     }
                 } else if isRegularFile {
                     let parentURL = outputURL.deletingLastPathComponent()
-                    try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
-                    let fileManager = FileManager.default
+                    try fileManager.createDirectory(at: parentURL, withIntermediateDirectories: true)
                     if let attributes = try? fileManager.attributesOfItem(atPath: outputURL.path),
                        attributes[.type] as? FileAttributeType == .typeSymbolicLink {
                         try fileManager.removeItem(at: outputURL)
@@ -91,6 +104,38 @@ public enum TarArchiveExtractor {
             if padding > 0 {
                 try skipExactly(padding, from: input)
             }
+        }
+    }
+
+    private static func validateNoSymlinkedAncestors(
+        relativePath: String,
+        under destinationURL: URL,
+        canonicalDestination: URL,
+        canonicalPrefix: String,
+        isDirectory: Bool,
+        fileManager: FileManager
+    ) throws {
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard !components.isEmpty else {
+            throw TarArchiveExtractorError.pathTraversalDetected
+        }
+        var current = destinationURL
+        for (index, component) in components.enumerated() {
+            current.appendPathComponent(component)
+            let isLast = index == components.count - 1
+            if let attributes = try? fileManager.attributesOfItem(atPath: current.path),
+               attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                if !isLast || isDirectory {
+                    throw TarArchiveExtractorError.pathTraversalDetected
+                }
+            }
+        }
+        let checkURL = isDirectory
+            ? destinationURL.appendingPathComponent(relativePath, isDirectory: true)
+            : destinationURL.appendingPathComponent(relativePath, isDirectory: false).deletingLastPathComponent()
+        let resolvedPath = checkURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if resolvedPath != canonicalDestination.path && !resolvedPath.hasPrefix(canonicalPrefix) {
+            throw TarArchiveExtractorError.pathTraversalDetected
         }
     }
 

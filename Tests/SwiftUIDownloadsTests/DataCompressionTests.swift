@@ -223,4 +223,59 @@ final class DataCompressionTests: XCTestCase {
             }
         }
     }
+
+    func testTarArchiveExtractorRejectsSymlinkedIntermediateDirectoryTraversal() throws {
+        func makeTarEntry(name: String, typeflag: UInt8, payload: Data = Data()) -> Data {
+            var header = Data(count: 512)
+            let nameBytes = Array(name.utf8)
+            header.replaceSubrange(0..<nameBytes.count, with: nameBytes)
+            let sizeBytes = Array(String(format: "%011o", payload.count).utf8)
+            header.replaceSubrange(124..<(124 + sizeBytes.count), with: sizeBytes)
+            header[156] = typeflag
+            var entry = header
+            entry.append(payload)
+            let remainder = payload.count % 512
+            if remainder != 0 {
+                entry.append(Data(count: 512 - remainder))
+            }
+            return entry
+        }
+
+        let fileManager = FileManager.default
+        let tempDir = fileManager.temporaryDirectory
+            .appendingPathComponent("TarSymlinkParentTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
+
+        let outsideDir = tempDir.appendingPathComponent("outside", isDirectory: true)
+        let destDir = tempDir.appendingPathComponent("dest", isDirectory: true)
+        try fileManager.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let secretURL = outsideDir.appendingPathComponent("secret.txt")
+        try Data("original".utf8).write(to: secretURL)
+        try fileManager.createSymbolicLink(at: destDir.appendingPathComponent("sub"), withDestinationURL: outsideDir)
+
+        var fileArchive = makeTarEntry(name: "sub/secret.txt", typeflag: UInt8(ascii: "0"), payload: Data("overwritten".utf8))
+        fileArchive.append(Data(count: 1024))
+        let fileArchiveURL = tempDir.appendingPathComponent("file-traversal.tar")
+        try fileArchive.write(to: fileArchiveURL)
+        XCTAssertThrowsError(try TarArchiveExtractor.extract(archiveURL: fileArchiveURL, to: destDir)) { error in
+            guard case TarArchiveExtractorError.pathTraversalDetected = error else {
+                return XCTFail("Expected pathTraversalDetected, got \(error)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: secretURL), Data("original".utf8))
+
+        var dirArchive = makeTarEntry(name: "sub/nested/", typeflag: UInt8(ascii: "5"))
+        dirArchive.append(Data(count: 1024))
+        let dirArchiveURL = tempDir.appendingPathComponent("dir-traversal.tar")
+        try dirArchive.write(to: dirArchiveURL)
+        XCTAssertThrowsError(try TarArchiveExtractor.extract(archiveURL: dirArchiveURL, to: destDir)) { error in
+            guard case TarArchiveExtractorError.pathTraversalDetected = error else {
+                return XCTFail("Expected pathTraversalDetected, got \(error)")
+            }
+        }
+        XCTAssertFalse(fileManager.fileExists(atPath: outsideDir.appendingPathComponent("nested").path))
+    }
 }
