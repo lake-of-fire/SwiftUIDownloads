@@ -842,8 +842,17 @@ public class Downloadable: ObservableObject, Identifiable, Hashable, @unchecked 
         )
         request.httpMethod = "HEAD"
         let response = try await session.data(for: request).1
+        if let admissionError = downloadResponseAdmissionError(
+            response: response,
+            requestedURL: url
+        ) {
+            throw admissionError
+        }
+        guard !Task.isCancelled else { return }
+        guard await !existsLocally() else { return }
         let expectedContentLength = response.expectedContentLength
         await MainActor.run {
+            guard !self.isActive && !self.isFinishedProcessing else { return }
             self.fileSize = expectedContentLength >= 0
                 ? UInt64(expectedContentLength)
                 : nil

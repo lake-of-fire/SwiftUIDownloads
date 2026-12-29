@@ -591,6 +591,8 @@ public class DownloadController: NSObject, ObservableObject, @unchecked Sendable
 }
 
 struct DownloadRetryPolicy: Sendable {
+    static let maxAllowedDelaySeconds: Double = 86_400.0
+
     let maxAttempts: Int
     let initialDelaySeconds: Double
     let maxDelaySeconds: Double
@@ -598,14 +600,33 @@ struct DownloadRetryPolicy: Sendable {
     let maxServerRetryAfterSeconds: Double
 
     static var `default`: DownloadRetryPolicy {
-        let env = ProcessInfo.processInfo.environment
+        fromEnvironment(ProcessInfo.processInfo.environment)
+    }
+
+    static func fromEnvironment(_ env: [String: String]) -> DownloadRetryPolicy {
+        func finiteDouble(_ key: String, defaultValue: Double) -> Double {
+            guard let raw = env[key], let value = Double(raw), value.isFinite else {
+                return defaultValue
+            }
+            return value
+        }
+
         let attempts = max(1, Int(env["MANABI_DOWNLOAD_MAX_ATTEMPTS"] ?? "") ?? 3)
-        let initialDelay = max(0.05, Double(env["MANABI_DOWNLOAD_INITIAL_RETRY_DELAY_SECONDS"] ?? "") ?? 0.7)
-        let maxDelay = max(initialDelay, Double(env["MANABI_DOWNLOAD_MAX_RETRY_DELAY_SECONDS"] ?? "") ?? 6.0)
-        let jitter = min(max(Double(env["MANABI_DOWNLOAD_RETRY_JITTER_FRACTION"] ?? "") ?? 0.35, 0), 1)
-        let maxRetryAfter = max(
-            maxDelay,
-            Double(env["MANABI_DOWNLOAD_MAX_SERVER_RETRY_AFTER_SECONDS"] ?? "") ?? 120.0
+        let initialDelay = min(
+            maxAllowedDelaySeconds,
+            max(0.05, finiteDouble("MANABI_DOWNLOAD_INITIAL_RETRY_DELAY_SECONDS", defaultValue: 0.7))
+        )
+        let maxDelay = min(
+            maxAllowedDelaySeconds,
+            max(initialDelay, finiteDouble("MANABI_DOWNLOAD_MAX_RETRY_DELAY_SECONDS", defaultValue: 6.0))
+        )
+        let jitter = min(
+            max(finiteDouble("MANABI_DOWNLOAD_RETRY_JITTER_FRACTION", defaultValue: 0.35), 0),
+            1
+        )
+        let maxRetryAfter = min(
+            maxAllowedDelaySeconds,
+            max(maxDelay, finiteDouble("MANABI_DOWNLOAD_MAX_SERVER_RETRY_AFTER_SECONDS", defaultValue: 120.0))
         )
         return DownloadRetryPolicy(
             maxAttempts: attempts,
@@ -615,20 +636,36 @@ struct DownloadRetryPolicy: Sendable {
             maxServerRetryAfterSeconds: maxRetryAfter
         )
     }
+
+    static func retrySleepNanoseconds(forDelaySeconds seconds: Double) -> UInt64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let nanoseconds = seconds * 1_000_000_000
+        let maxRepresentable = Double(UInt64.max).nextDown
+        guard nanoseconds.isFinite else { return UInt64(maxRepresentable) }
+        return UInt64(min(nanoseconds, maxRepresentable))
+    }
+
     func delayBeforeRetrySeconds(forAttempt attempt: Int) -> Double {
         guard attempt > 1 else { return 0 }
+        let safeInitial = initialDelaySeconds.isFinite ? min(max(initialDelaySeconds, 0), Self.maxAllowedDelaySeconds) : 0
+        let safeMax = maxDelaySeconds.isFinite ? min(max(maxDelaySeconds, safeInitial), Self.maxAllowedDelaySeconds) : safeInitial
+        let safeJitter = jitterFraction.isFinite ? min(max(jitterFraction, 0), 1) : 0
         let exponent = Double(max(0, attempt - 2))
-        let baseDelay = min(maxDelaySeconds, initialDelaySeconds * pow(2.0, exponent))
-        let jitterMagnitude = baseDelay * jitterFraction
-        let lower = max(0, baseDelay - jitterMagnitude)
-        let upper = baseDelay + jitterMagnitude
+        let baseDelay = min(safeMax, safeInitial * pow(2.0, exponent))
+        let safeBase = baseDelay.isFinite ? max(0, baseDelay) : safeMax
+        let jitterMagnitude = safeBase * safeJitter
+        let lower = max(0, safeBase - jitterMagnitude)
+        let upper = min(Self.maxAllowedDelaySeconds, max(lower, safeBase + jitterMagnitude))
         return Double.random(in: lower...upper)
     }
 
     func retryDelaySeconds(forAttempt attempt: Int, error: Error) -> Double {
         let localDelay = delayBeforeRetrySeconds(forAttempt: attempt)
+        let safeMaxRetryAfter = maxServerRetryAfterSeconds.isFinite
+            ? min(max(maxServerRetryAfterSeconds, 0), Self.maxAllowedDelaySeconds)
+            : Self.maxAllowedDelaySeconds
         let serverDelay = serverSuggestedRetryDelaySeconds(from: error)
-            .map { min($0, maxServerRetryAfterSeconds) }
+            .flatMap { $0.isFinite && $0 > 0 ? min($0, safeMaxRetryAfter) : nil }
         return max(localDelay, serverDelay ?? 0)
     }
 }

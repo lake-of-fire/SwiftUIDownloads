@@ -252,8 +252,8 @@ extension DownloadController {
                     updatesRemoteModifiedAt: updatesRemoteModifiedAt,
                     transferredFileURL: transferResult.destinationLocation
                 )
+                _ = try? await download.awaitCompletionOrFailure()
             }
-            _ = try? await download.awaitCompletionOrFailure()
         }
         checksumRecoveryTasks[download.id] = ProcessingTaskRecord(
             id: taskID,
@@ -681,7 +681,9 @@ extension DownloadController {
                     importable.importStatusText = "Expanding…"
                     if importable.importProgress == nil {
                         let downloadFraction = download.downloadProgress.fractionCompleted
-                        importable.importProgress = min(downloadFraction, 0.999)
+                        if downloadFraction.isFinite {
+                            importable.importProgress = min(max(downloadFraction, 0), 0.999)
+                        }
                     }
                 }()
             }
@@ -802,7 +804,7 @@ extension DownloadController {
                               ) else {
                             return
                         }
-                        if let progress {
+                        if let progress, progress.isFinite {
                             importable.importProgress = min(max(progress, 0), 1)
                         }
                         if let status {
@@ -885,6 +887,11 @@ extension DownloadController {
                                 options: .usingNewMetadataOnly
                             )
                         } else {
+                            if (try? FileManager.default.attributesOfItem(
+                                atPath: download.localDestination.path
+                            ))?[.type] as? FileAttributeType == .typeSymbolicLink {
+                                try FileManager.default.removeItem(at: download.localDestination)
+                            }
                             try FileManager.default.moveItem(
                                 at: stagedUncompressedFileURL,
                                 to: download.localDestination

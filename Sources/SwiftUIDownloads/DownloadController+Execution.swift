@@ -61,6 +61,11 @@ extension DownloadController {
     }
 
     @DownloadActor
+    func hasPendingCompletionMetadataRetry(for id: DownloadOperationKey) -> Bool {
+        completionMetadataRetryDownloadIDs.contains(id)
+    }
+
+    @DownloadActor
     func currentWork(for key: DownloadOperationKey) -> ProcessingTaskRecord? {
         // A transfer owns its finish phase; recovery likewise owns its processor.
         // Prefer the enclosing producer so a join includes its entire lifetime.
@@ -378,7 +383,8 @@ extension DownloadController {
         ) { return true }
         guard !Task.isCancelled else { return false }
         var cachedArtifactSnapshot: LocalArtifactValidationSnapshot?
-        if assuredDownloads.contains(download) && !failedDownloads.contains(download) {
+        if assuredDownloads.contains(download) && !failedDownloads.contains(download),
+           await !hasPendingCompletionMetadataRetry(for: download.id) {
             let importable = download as? ImportableDownloadable
             let importIsComplete = await importable?.isImported() ?? true
             let importedWithoutRetainedSource = importIsComplete
@@ -725,11 +731,29 @@ extension DownloadController {
         let allTasks = await session.allTasks
         if allTasks.first(where: {
             $0.taskDescription == download.id.taskDescription
-                && ($0.state == .running || $0.state == .suspended)
+                && $0.state == .running
         }) != nil {
             // Active task exists.
             if isSilentUpdate {
                 await restoreInstalledStateAfterSilentUpdateFailure(download)
+            } else {
+                let conflictError = URLError(.resourceUnavailable)
+                await MainActor.run { [weak self] in
+                    self?.finishedDownloads.remove(download)
+                    self?.failedDownloads.insert(download)
+                    self?.activeDownloads.remove(download)
+                    download.isFailed = true
+                    download.isActive = false
+                    download.isFinishedDownloading = false
+                    download.isFinishedProcessing = false
+                    download.isUpdatingInstalledArtifact = false
+                    download.downloadProgress = .completed(
+                        destinationLocation: nil,
+                        etag: nil,
+                        error: conflictError
+                    )
+                }
+                clearDownloadStatusObservers(forDownloadID: download.id)
             }
             return nil
         }
@@ -767,7 +791,9 @@ extension DownloadController {
                     forAttempt: attempt + 1,
                     error: error
                 )
-                let nanoseconds = UInt64(delaySeconds * 1_000_000_000)
+                let nanoseconds = DownloadRetryPolicy.retrySleepNanoseconds(
+                    forDelaySeconds: delaySeconds
+                )
                 do {
                     try await retrySleeper(nanoseconds)
                     try Task.checkCancellation()

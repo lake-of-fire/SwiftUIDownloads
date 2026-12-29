@@ -131,18 +131,20 @@ public enum DownloadableLocalMirrorSeeder {
     ) -> [String: SeedResult] {
         guard isEligibleForLocalMirrorSeeding(arguments: arguments, environment: environment) else {
             return Dictionary(
-                uniqueKeysWithValues: downloadables.map {
+                downloadables.map {
                     ($0.localDestination.lastPathComponent, SeedResult(outcome: .skippedIneligible))
-                }
+                },
+                uniquingKeysWith: { _, latest in latest }
             )
         }
         let resolvedMirrorDirs = mirrorDirectories
             ?? defaultHostDictionaryMirrorDirectories(environment: environment)
         guard !resolvedMirrorDirs.isEmpty else {
             return Dictionary(
-                uniqueKeysWithValues: downloadables.map {
+                downloadables.map {
                     ($0.localDestination.lastPathComponent, SeedResult(outcome: .skippedMirrorUnavailable))
-                }
+                },
+                uniquingKeysWith: { _, latest in latest }
             )
         }
 

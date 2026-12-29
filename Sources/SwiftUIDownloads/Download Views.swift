@@ -79,7 +79,8 @@ public struct DownloadProgress: View {
         case .completed(let destinationLocation, _, let error):
             guard destinationLocation != nil, error == nil else { return .none }
             if let importable = download as? ImportableDownloadable,
-               let importProgress = importable.importProgress {
+               let importProgress = importable.importProgress,
+               importProgress.isFinite {
                 return .determinate(importProgress)
             }
             return .indeterminate
@@ -105,7 +106,8 @@ public struct DownloadProgress: View {
         case .completed(let destinationLocation, _, let error):
             if destinationLocation != nil && error == nil {
                 if let importable = download as? ImportableDownloadable,
-                   let importProgress = importable.importProgress {
+                   let importProgress = importable.importProgress,
+                   importProgress.isFinite {
                     return importProgress
                 }
                 return 1.0
@@ -133,7 +135,7 @@ public struct DownloadProgress: View {
                 if shouldShowProgress {
                     switch progressStyle {
                     case .determinate(let progress):
-                        ProgressView(value: min(max(progress, 0), 1))
+                        ProgressView(value: progress.isFinite ? min(max(progress, 0), 1) : 0)
                             .progressViewStyle(.linear)
                             .frame(height: 5)
                             .clipShape(Capsule())
@@ -408,7 +410,7 @@ struct InnerDownloadProgressView: View {
             ZStack {
                 Color.init(white: 1, opacity: 0.00000000001) // Clickability
 
-                if let fractionCompleted {
+                if let fractionCompleted, fractionCompleted.isFinite {
                     let radius = size / 2 - size / 20
                     Path { path in
                         path.addArc(center: CGPoint(x: size / 2, y: size / 2), radius: radius, startAngle: Angle(degrees: 0), endAngle: Angle(degrees: 360), clockwise: false)
@@ -420,7 +422,7 @@ struct InnerDownloadProgressView: View {
 
                     Path { path in
                         let startAngle = Angle(degrees: 0)
-                        let endAngle = Angle(degrees: Double(360 * min(fractionCompleted, 1.0)))
+                        let endAngle = Angle(degrees: 360 * min(max(fractionCompleted, 0.0), 1.0))
                         path.addArc(center: CGPoint(x: size / 2, y: size / 2), radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
                     }
                     .stroke(style: StrokeStyle(lineWidth: size / 7, lineCap: .round, lineJoin: .round))
